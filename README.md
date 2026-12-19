@@ -1,6 +1,22 @@
 # DriftSieve
 
+[![CI](https://img.shields.io/github/actions/workflow/status/chandanasrividya99/driftsieve/ci.yml?branch=main&label=CI)](https://github.com/chandanasrividya99/driftsieve/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/chandanasrividya99/driftsieve?sort=semver)](https://github.com/chandanasrividya99/driftsieve/releases/latest)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/chandanasrividya99/driftsieve)](https://github.com/chandanasrividya99/driftsieve/blob/main/go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-DriftSieve-2088FF?logo=github-actions&logoColor=white)](https://github.com/marketplace/actions/driftsieve)
+
 > **Argo CD / `helm diff` tell you what changed; DriftSieve tells you whether it matters.**
+
+![DriftSieve PR Comment](docs/images/pr-comment.png)
+
+### Try it in 10 seconds
+
+```bash
+brew install chandanasrividya99/tap/driftsieve # or: go install github.com/chandanasrividya99/driftsieve/cmd/driftsieve@latest
+git clone https://github.com/chandanasrividya99/driftsieve.git && cd driftsieve
+driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --code-root testdata/services
+```
 
 DriftSieve is a lightweight Go CLI and drop-in GitHub Action that semantically compares configuration files (`.yaml`, `.yml`, `.json`, `.properties` — including multi-document Kubernetes manifests) across 2–N environments, separates **expected environment variance** from **accidental drift**, and assigns an explainable **0–100 risk score** to every difference.
 
@@ -17,6 +33,14 @@ DriftSieve filters that noise out by combining **built-in risk priors**, **your 
 ## Install & CLI Quickstart
 
 ### Install
+
+**Homebrew (macOS / Linux):**
+
+```bash
+brew install chandanasrividya99/tap/driftsieve
+```
+
+**Go:**
 
 ```bash
 go install github.com/chandanasrividya99/driftsieve/cmd/driftsieve@latest
