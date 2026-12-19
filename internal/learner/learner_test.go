@@ -270,6 +270,27 @@ func TestLearnGracefulDegradation(t *testing.T) {
 			wantShallow:    true,
 			wantSufficient: false,
 		},
+		{
+			name: "two commit repo still has insufficient history (requires at least 3)",
+			setup: func(t *testing.T) ([]string, []differ.Diff) {
+				repo := initTestRepo(t)
+				devDir := filepath.Join(repo, "envs", "dev")
+				prodDir := filepath.Join(repo, "envs", "prod")
+				writeRepoFile(t, repo, "envs/dev/app.yaml", "timeout: 5s\n")
+				writeRepoFile(t, repo, "envs/prod/app.yaml", "timeout: 60s\n")
+				commitAt(t, repo, "commit 1", time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+				writeRepoFile(t, repo, "envs/prod/app.yaml", "timeout: 30s\n")
+				commitAt(t, repo, "commit 2", time.Date(2026, 3, 5, 0, 0, 0, 0, time.UTC))
+				res, err := differ.CompareDirs([]string{devDir, prodDir})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return []string{devDir, prodDir}, res.Diffs
+			},
+			wantAvailable:  true,
+			wantShallow:    true,
+			wantSufficient: false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -323,7 +344,14 @@ func TestClassify(t *testing.T) {
 			want:          ClassSuspicious,
 		},
 		{
-			name:          "insufficient history falls back to v1 expected prior",
+			name:          "insufficient history (2 samples) does not override high-risk key to EXPECTED",
+			hist:          &KeyHistory{TotalSamples: 2, DifferedSamples: 2, VarianceRatio: 1.0},
+			expectedPrior: false,
+			baseScore:     80,
+			want:          ClassAccidentalDrift,
+		},
+		{
+			name:          "insufficient history (1 sample) falls back to v1 expected prior",
 			hist:          &KeyHistory{TotalSamples: 1, DifferedSamples: 0, VarianceRatio: 0.0},
 			expectedPrior: true,
 			baseScore:     12,

@@ -337,7 +337,51 @@ func TestScoreDiffWithHistory(t *testing.T) {
 			},
 		},
 		{
-			name: "insufficient history falls back to v1 score",
+			name: "insufficient history (2 samples) does not override high-risk key to EXPECTED",
+			diff: differ.Diff{
+				File: "app.json",
+				Key:  "http.timeout",
+				Type: differ.DiffChanged,
+				Values: map[string]*string{
+					"dev":     strPtr("5s"),
+					"staging": strPtr("5s"),
+					"prod":    strPtr("60s"),
+				},
+			},
+			hist: &learner.KeyHistory{
+				TotalSamples:    2,
+				DifferedSamples: 2,
+				VarianceRatio:   1.0,
+			},
+			wantClass:    ClassAccidentalDrift,
+			wantScoreRel: "equal",
+		},
+		{
+			name: "security control weakening never receives EXPECTED 0.45x down-weight",
+			diff: differ.Diff{
+				File: "app.json",
+				Key:  "security.tls.enabled",
+				Type: differ.DiffChanged,
+				Values: map[string]*string{
+					"dev":     strPtr("true"),
+					"staging": strPtr("true"),
+					"prod":    strPtr("false"),
+				},
+			},
+			hist: &learner.KeyHistory{
+				TotalSamples:    10,
+				DifferedSamples: 10,
+				VarianceRatio:   1.0,
+			},
+			wantClass:    ClassSuspicious,
+			wantScoreRel: "equal",
+			wantReasonParts: []string{
+				"security control weakened",
+				"historically differs across envs (10/10 commits)",
+			},
+		},
+		{
+			name: "insufficient history (1 sample) falls back to v1 score",
 			diff: differ.Diff{
 				File: "app.json",
 				Key:  "cache.ttl",

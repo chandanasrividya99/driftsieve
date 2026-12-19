@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   test-and-dogfood:
@@ -48,7 +47,7 @@ jobs:
 
           echo "=== Verify --fail-on-risk exit code ==="
           set +e
-          ./driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --format md --fail-on-risk 70 > /dev/null
+          ./driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --no-git --format md --fail-on-risk 70 > /dev/null
           rc=$?
           set -e
           if [ "$rc" -ne 2 ]; then
@@ -56,8 +55,19 @@ jobs:
             exit 1
           fi
 
+  dogfood-pr:
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Dogfood GitHub Action on pull requests
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         uses: ./
         with:
           dirs: testdata/envs/dev testdata/envs/staging testdata/envs/prod

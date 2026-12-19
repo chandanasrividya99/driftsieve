@@ -223,7 +223,8 @@ func ScoreDiffWithSignals(d differ.Diff, envs []string, hist *learner.KeyHistory
 	}
 
 	// Signal 3: Security control weakened (e.g., tls enabled -> false, or insecure -> true).
-	if isSecurity && securityWeakened(d, envs, tokens) {
+	weakenedSecurity := isSecurity && securityWeakened(d, envs, tokens)
+	if weakenedSecurity {
 		score += 15
 		reasons = append(reasons, "security control weakened")
 	}
@@ -243,9 +244,15 @@ func ScoreDiffWithSignals(d differ.Diff, envs []string, hist *learner.KeyHistory
 	// Phase 2: Combine learned git history classification + multipliers + churn/revert boosts.
 	var classification Classification
 	if hist != nil && hist.HasSufficientHistory() {
-		classification = learner.Classify(hist, isExpected, score)
-		reasons = append(reasons, formatVarianceEvidence(hist, classification))
-		score = applyClassificationMultiplier(score, classification)
+		histClass := learner.Classify(hist, isExpected, score)
+		reasons = append(reasons, formatVarianceEvidence(hist, histClass))
+		classification = histClass
+		// Never down-weight weakened security controls (e.g., tls.enabled=false in prod) as EXPECTED.
+		if weakenedSecurity && classification == ClassExpected {
+			classification = ClassSuspicious
+		} else {
+			score = applyClassificationMultiplier(score, classification)
+		}
 	} else {
 		classification = learner.Classify(nil, isExpected, score)
 	}
