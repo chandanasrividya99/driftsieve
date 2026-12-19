@@ -1,5 +1,5 @@
 # Binaries
-driftsieve
+/driftsieve
 *.exe
 *.dll
 *.so

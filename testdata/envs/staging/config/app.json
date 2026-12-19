@@ -1,0 +1,20 @@
+{
+  "service": {
+    "name": "checkout-api"
+  },
+  "api": {
+    "baseUrl": "https://staging.api.acme.internal"
+  },
+  "http": {
+    "timeout": "5s",
+    "retries": 3
+  },
+  "security": {
+    "tls": {
+      "enabled": true
+    }
+  },
+  "logging": {
+    "level": "info"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "service": {
+    "name": "checkout-api"
+  },
+  "api": {
+    "baseUrl": "https://api.acme.internal"
+  },
+  "http": {
+    "timeout": "60s",
+    "retries": 3
+  },
+  "security": {
+    "tls": {
+      "enabled": false
+    }
+  },
+  "logging": {
+    "level": "warn"
+  }
+}
