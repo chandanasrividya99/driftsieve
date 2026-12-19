@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  test-and-dogfood:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests
+        run: go test -v -race ./...
+
+      - name: Dogfood DriftSieve CLI against testdata
+        run: |
+          set -euo pipefail
+          go build -o ./driftsieve ./cmd/driftsieve
+
+          echo "=== Markdown format ==="
+          ./driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --format md
+
+          echo "=== Table format ==="
+          ./driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --format table
+
+          echo "=== JSON format ==="
+          ./driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --format json
+
+          echo "=== No-git mode ==="
+          ./driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --no-git --format md
+
+          echo "=== Verify --fail-on-risk exit code ==="
+          set +e
+          ./driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --format md --fail-on-risk 70 > /dev/null
+          rc=$?
+          set -e
+          if [ "$rc" -ne 2 ]; then
+            echo "Expected exit code 2 for --fail-on-risk 70, got $rc"
+            exit 1
+          fi
+
+      - name: Dogfood GitHub Action on pull requests
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: ./
+        with:
+          dirs: testdata/envs/dev testdata/envs/staging testdata/envs/prod
+          format: md
+          history-limit: '100'
+          comment: 'true'

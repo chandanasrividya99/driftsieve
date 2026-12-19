@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDiffCommand(t *testing.T) {
@@ -102,5 +104,72 @@ func TestDiffCommand(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDiffCommandGitAndNoGitFlags(t *testing.T) {
+	repo := t.TempDir()
+	runGitCmd := func(env []string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), env...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGitCmd(nil, "init", "-b", "main")
+	runGitCmd(nil, "config", "user.name", "Test")
+	runGitCmd(nil, "config", "user.email", "test@example.com")
+
+	devDir := filepath.Join(repo, "envs", "dev")
+	prodDir := filepath.Join(repo, "envs", "prod")
+	if err := os.MkdirAll(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(prodDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		if err := os.WriteFile(filepath.Join(devDir, "app.json"), []byte(`{"custom":{"setting":"same"},"replicas":1}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(prodDir, "app.json"), []byte(`{"custom":{"setting":"same"},"replicas":`+string(rune('2'+i))+`}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmd(nil, "add", ".")
+		ts := baseTime.Add(time.Duration(i) * 72 * time.Hour).Format(time.RFC3339)
+		runGitCmd([]string{"GIT_AUTHOR_DATE=" + ts, "GIT_COMMITTER_DATE=" + ts}, "commit", "-m", "update replicas")
+	}
+
+	// Introduce working-tree drift on custom.setting in prod.
+	if err := os.WriteFile(filepath.Join(prodDir, "app.json"), []byte(`{"custom":{"setting":"drifted"},"replicas":5}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// With git enabled: should cite historical evidence.
+	var withGitOut, withGitErr bytes.Buffer
+	if err := execute([]string{"diff", devDir, prodDir, "--format", "md", "--history-limit", "50"}, &withGitOut, &withGitErr); err != nil {
+		t.Fatalf("execute with git error: %v", err)
+	}
+	if !strings.Contains(withGitOut.String(), "historically identical across envs (0/3 commits)") {
+		t.Errorf("expected git history evidence in output:\n%s", withGitOut.String())
+	}
+
+	// With --no-git: should omit git history evidence.
+	var noGitOut, noGitErr bytes.Buffer
+	if err := execute([]string{"diff", devDir, prodDir, "--format", "md", "--no-git"}, &noGitOut, &noGitErr); err != nil {
+		t.Fatalf("execute with --no-git error: %v", err)
+	}
+	if strings.Contains(noGitOut.String(), "historically identical") {
+		t.Errorf("did not expect git history evidence with --no-git:\n%s", noGitOut.String())
+	}
+
+	// Invalid --history-limit should fail when git is enabled.
+	var badOut, badErr bytes.Buffer
+	if err := execute([]string{"diff", devDir, prodDir, "--history-limit", "0"}, &badOut, &badErr); err == nil {
+		t.Fatalf("expected error for --history-limit 0, got nil")
 	}
 }

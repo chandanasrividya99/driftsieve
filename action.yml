@@ -1,0 +1,166 @@
+name: 'DriftSieve'
+description: 'Detect, classify, and risk-score configuration drift across environments on pull requests.'
+
+inputs:
+  dirs:
+    description: 'Space-separated list of 2-N environment directories to compare (e.g. "envs/dev envs/staging envs/prod")'
+    required: true
+  format:
+    description: 'Output format: md, table, or json'
+    required: false
+    default: 'md'
+  fail-on-risk:
+    description: 'Fail the check if any diff risk score is >= threshold (0-100). Leave empty to disable.'
+    required: false
+    default: ''
+  no-git:
+    description: 'Disable git history learning and use v1 risk priors only (true/false)'
+    required: false
+    default: 'false'
+  history-limit:
+    description: 'Maximum number of git commits touching the target directories to inspect'
+    required: false
+    default: '100'
+  comment:
+    description: 'Post or update a sticky PR comment with the DriftSieve report (true/false)'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token used to post or update sticky PR comments'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  report-path:
+    description: 'Path to the generated DriftSieve report file'
+    value: ${{ steps.run.outputs.report-path }}
+  exit-code:
+    description: 'Exit code returned by driftsieve diff (0 = ok, 2 = risk threshold exceeded)'
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache-dependency-path: ${{ github.action_path }}/go.sum
+
+    - name: Build DriftSieve
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BIN_PATH: ${{ runner.temp }}/driftsieve
+      run: |
+        set -euo pipefail
+        (cd "$ACTION_PATH" && go build -o "$BIN_PATH" ./cmd/driftsieve)
+
+    - name: Run DriftSieve diff
+      id: run
+      shell: bash
+      env:
+        BIN_PATH: ${{ runner.temp }}/driftsieve
+        REPORT_PATH: ${{ runner.temp }}/driftsieve-report.txt
+        INPUT_DIRS: ${{ inputs.dirs }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
+        INPUT_NO_GIT: ${{ inputs.no-git }}
+        INPUT_HISTORY_LIMIT: ${{ inputs.history-limit }}
+      run: |
+        set -euo pipefail
+
+        read -r -a dir_args <<< "$INPUT_DIRS"
+        if [ "${#dir_args[@]}" -lt 2 ]; then
+          echo "::error::inputs.dirs must contain at least 2 space-separated directories"
+          exit 1
+        fi
+
+        cmd=("$BIN_PATH" "diff" "${dir_args[@]}" "--format" "$INPUT_FORMAT" "--history-limit" "$INPUT_HISTORY_LIMIT")
+        if [ "$INPUT_NO_GIT" = "true" ]; then
+          cmd+=("--no-git")
+        fi
+        if [ -n "$INPUT_FAIL_ON_RISK" ]; then
+          cmd+=("--fail-on-risk" "$INPUT_FAIL_ON_RISK")
+        fi
+
+        set +e
+        "${cmd[@]}" > "$REPORT_PATH"
+        exit_code=$?
+        set -e
+
+        cat "$REPORT_PATH"
+        if [ "$INPUT_FORMAT" = "md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        echo "report-path=$REPORT_PATH" >> "$GITHUB_OUTPUT"
+        echo "exit-code=$exit_code" >> "$GITHUB_OUTPUT"
+
+    - name: Post or update sticky PR comment
+      if: ${{ inputs.comment == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') }}
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- driftsieve-report -->';
+          const reportPath = process.env.REPORT_PATH;
+          const format = (process.env.INPUT_FORMAT || 'md').toLowerCase();
+          const failOnRisk = process.env.INPUT_FAIL_ON_RISK || '';
+          const exitCode = Number(process.env.EXIT_CODE || '0');
+
+          let reportBody = fs.readFileSync(reportPath, 'utf8').trim();
+          if (format !== 'md' && format !== 'markdown') {
+            const lang = format === 'json' ? 'json' : 'text';
+            reportBody = '```' + lang + '\n' + reportBody + '\n```';
+          }
+
+          let footer = '';
+          if (exitCode === 2 && failOnRisk !== '') {
+            footer = `\n\n> [!WARNING]\n> DriftSieve check failed because max risk score reached or exceeded \`--fail-on-risk ${failOnRisk}\`.`;
+          }
+
+          const body = `${marker}\n${reportBody}${footer}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number,
+            per_page: 100,
+          });
+
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+            core.info(`Updated sticky DriftSieve comment #${existing.id}`);
+          } else {
+            const created = await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+            core.info(`Created sticky DriftSieve comment #${created.data.id}`);
+          }
+      env:
+        REPORT_PATH: ${{ steps.run.outputs.report-path }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
+        EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+
+    - name: Enforce DriftSieve exit status
+      shell: bash
+      env:
+        DRIFTSIEVE_EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+      run: |
+        if [ "$DRIFTSIEVE_EXIT_CODE" -ne 0 ]; then
+          exit "$DRIFTSIEVE_EXIT_CODE"
+        fi

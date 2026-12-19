@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/chandanasrividya99/driftsieve/internal/differ"
+	"github.com/chandanasrividya99/driftsieve/internal/learner"
 )
 
 func strPtr(s string) *string {
@@ -246,6 +247,142 @@ func TestTokenizeKey(t *testing.T) {
 			got := tokenizeKey(tc.key)
 			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
 				t.Errorf("tokenizeKey(%q) = %v, want %v", tc.key, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScoreDiffWithHistory(t *testing.T) {
+	envs := []string{"dev", "staging", "prod"}
+
+	tests := []struct {
+		name            string
+		diff            differ.Diff
+		hist            *learner.KeyHistory
+		wantClass       Classification
+		wantScoreRel    string // "lower", "higher", or "equal" compared to v1 score without history
+		wantReasonParts []string
+	}{
+		{
+			name: "historically differing resource limit is down-weighted as EXPECTED",
+			diff: differ.Diff{
+				File: "k8s/deployment.yaml",
+				Key:  "spec.template.spec.containers[0].resources.limits.cpu",
+				Type: differ.DiffChanged,
+				Values: map[string]*string{
+					"dev":     strPtr("250m"),
+					"staging": strPtr("500m"),
+					"prod":    strPtr("1000m"),
+				},
+			},
+			hist: &learner.KeyHistory{
+				TotalSamples:    12,
+				DifferedSamples: 12,
+				VarianceRatio:   1.0,
+			},
+			wantClass:       ClassExpected,
+			wantScoreRel:    "lower",
+			wantReasonParts: []string{"historically differs across envs (12/12 commits)"},
+		},
+		{
+			name: "historically identical general key is amplified as ACCIDENTAL_DRIFT",
+			diff: differ.Diff{
+				File: "app.json",
+				Key:  "checkout.currencyRounding",
+				Type: differ.DiffChanged,
+				Values: map[string]*string{
+					"dev":     strPtr("half_even"),
+					"staging": strPtr("half_even"),
+					"prod":    strPtr("floor"),
+				},
+			},
+			hist: &learner.KeyHistory{
+				TotalSamples:    12,
+				DifferedSamples: 0,
+				VarianceRatio:   0.0,
+			},
+			wantClass:       ClassAccidentalDrift,
+			wantScoreRel:    "higher",
+			wantReasonParts: []string{"historically identical across envs (0/12 commits)"},
+		},
+		{
+			name: "revert hotfix and rapid follow-up boosts score with explicit evidence",
+			diff: differ.Diff{
+				File: "app.json",
+				Key:  "cache.ttl",
+				Type: differ.DiffChanged,
+				Values: map[string]*string{
+					"dev":     strPtr("60s"),
+					"staging": strPtr("120s"),
+					"prod":    strPtr("300s"),
+				},
+			},
+			hist: &learner.KeyHistory{
+				TotalSamples:       10,
+				DifferedSamples:    5,
+				VarianceRatio:      0.5,
+				RevertCount:        2,
+				HotfixCount:        1,
+				RapidFollowUpCount: 2,
+				TouchCount:         5,
+			},
+			wantClass:    ClassSuspicious,
+			wantScoreRel: "higher",
+			wantReasonParts: []string{
+				"intermittently differs across envs (5/10 commits)",
+				"touched in 2 reverts",
+				"touched in 1 hotfix",
+				"2 rapid follow-up edits within 48h",
+			},
+		},
+		{
+			name: "insufficient history falls back to v1 score",
+			diff: differ.Diff{
+				File: "app.json",
+				Key:  "cache.ttl",
+				Type: differ.DiffChanged,
+				Values: map[string]*string{
+					"dev":     strPtr("60s"),
+					"staging": strPtr("120s"),
+					"prod":    strPtr("300s"),
+				},
+			},
+			hist: &learner.KeyHistory{
+				TotalSamples:    1,
+				DifferedSamples: 1,
+				VarianceRatio:   1.0,
+			},
+			wantClass:    ClassSuspicious,
+			wantScoreRel: "equal",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			v1 := ScoreDiff(tc.diff, envs)
+			got := ScoreDiffWithHistory(tc.diff, envs, tc.hist)
+
+			if got.Classification != tc.wantClass {
+				t.Errorf("Classification = %q, want %q", got.Classification, tc.wantClass)
+			}
+			switch tc.wantScoreRel {
+			case "lower":
+				if got.Score >= v1.Score {
+					t.Errorf("expected history-adjusted score (%d) < v1 score (%d)", got.Score, v1.Score)
+				}
+			case "higher":
+				if got.Score <= v1.Score {
+					t.Errorf("expected history-adjusted score (%d) > v1 score (%d)", got.Score, v1.Score)
+				}
+			case "equal":
+				if got.Score != v1.Score {
+					t.Errorf("expected history-adjusted score (%d) == v1 score (%d)", got.Score, v1.Score)
+				}
+			}
+			for _, part := range tc.wantReasonParts {
+				if !strings.Contains(got.Reason, part) {
+					t.Errorf("Reason %q missing %q", got.Reason, part)
+				}
 			}
 		})
 	}

@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/chandanasrividya99/driftsieve/internal/differ"
+	"github.com/chandanasrividya99/driftsieve/internal/learner"
 )
 
 // Severity represents a human-readable risk tier derived from a 0-100 score.
@@ -22,21 +23,22 @@ const (
 )
 
 // Classification represents whether a diff looks like expected variance or drift.
-type Classification string
+type Classification = learner.Classification
 
 const (
-	ClassExpected        Classification = "EXPECTED"
-	ClassSuspicious      Classification = "SUSPICIOUS"
-	ClassAccidentalDrift Classification = "ACCIDENTAL_DRIFT"
+	ClassExpected        = learner.ClassExpected
+	ClassSuspicious      = learner.ClassSuspicious
+	ClassAccidentalDrift = learner.ClassAccidentalDrift
 )
 
 // ScoredDiff pairs a semantic diff with its computed 0-100 risk score and rationale.
 type ScoredDiff struct {
 	differ.Diff
-	Score          int            `json:"score"`
-	Severity       Severity       `json:"severity"`
-	Classification Classification `json:"classification"`
-	Reason         string         `json:"reason"`
+	Score          int                 `json:"score"`
+	Severity       Severity            `json:"severity"`
+	Classification Classification      `json:"classification"`
+	Reason         string              `json:"reason"`
+	History        *learner.KeyHistory `json:"history,omitempty"`
 }
 
 // Result holds ordered environment names and diffs sorted from highest risk to lowest.
@@ -123,15 +125,25 @@ var builtInPriors = []priorRule{
 	},
 }
 
-// ScoreAll evaluates every diff in res using built-in risk priors and returns them
-// sorted by Score descending, then File and Key ascending.
+// ScoreAll evaluates every diff in res using built-in risk priors (v1 mode, without git history)
+// and returns them sorted by Score descending, then File and Key ascending.
 func ScoreAll(res *differ.Result) *Result {
+	return ScoreAllWithHistory(res, nil)
+}
+
+// ScoreAllWithHistory evaluates every diff in res combining built-in priors with learned git history.
+// When history is nil or unavailable, it degrades cleanly to v1 heuristic scoring.
+func ScoreAllWithHistory(res *differ.Result, history *learner.Result) *Result {
 	if res == nil {
 		return &Result{}
 	}
 	scored := make([]ScoredDiff, 0, len(res.Diffs))
 	for _, d := range res.Diffs {
-		scored = append(scored, ScoreDiff(d, res.Environments))
+		var keyHist *learner.KeyHistory
+		if history != nil && history.Available {
+			keyHist = history.Lookup(d.File, d.Key)
+		}
+		scored = append(scored, ScoreDiffWithHistory(d, res.Environments, keyHist))
 	}
 	sort.Slice(scored, func(i, j int) bool {
 		if scored[i].Score != scored[j].Score {
@@ -150,6 +162,12 @@ func ScoreAll(res *differ.Result) *Result {
 
 // ScoreDiff computes a v1 0-100 risk score, severity, classification, and explanation for a single diff.
 func ScoreDiff(d differ.Diff, envs []string) ScoredDiff {
+	return ScoreDiffWithHistory(d, envs, nil)
+}
+
+// ScoreDiffWithHistory computes a 0-100 risk score combining built-in priors, v1 semantic signals,
+// classification multipliers, and git history signals (variance ratio, reverts, hotfixes, rapid churn).
+func ScoreDiffWithHistory(d differ.Diff, envs []string, hist *learner.KeyHistory) ScoredDiff {
 	tokens := tokenizeKey(d.Key)
 	rule, matchedToken := matchPrior(tokens)
 
@@ -201,9 +219,30 @@ func ScoreDiff(d differ.Diff, envs []string) ScoredDiff {
 		reasons = append(reasons, "large magnitude change")
 	}
 
+	// Phase 2: Combine learned git history classification + multipliers + churn/revert boosts.
+	var classification Classification
+	if hist != nil && hist.HasSufficientHistory() {
+		classification = learner.Classify(hist, isExpected, score)
+		reasons = append(reasons, formatVarianceEvidence(hist, classification))
+		score = applyClassificationMultiplier(score, classification)
+	} else {
+		classification = learner.Classify(nil, isExpected, score)
+	}
+
+	if hist != nil {
+		boost, churnReasons := computeChurnBoost(hist)
+		score += boost
+		reasons = append(reasons, churnReasons...)
+	}
+
 	score = clampScore(score)
 	severity := severityForScore(score)
-	classification := classifyV1(score, isExpected)
+
+	var attachedHist *learner.KeyHistory
+	if hist != nil && (hist.TotalSamples > 0 || hist.TouchCount > 0) {
+		hCopy := *hist
+		attachedHist = &hCopy
+	}
 
 	return ScoredDiff{
 		Diff:           d,
@@ -211,7 +250,81 @@ func ScoreDiff(d differ.Diff, envs []string) ScoredDiff {
 		Severity:       severity,
 		Classification: classification,
 		Reason:         strings.Join(reasons, "; "),
+		History:        attachedHist,
 	}
+}
+
+func applyClassificationMultiplier(score int, cls Classification) int {
+	switch cls {
+	case ClassExpected:
+		return int(math.Round(float64(score) * 0.45))
+	case ClassAccidentalDrift:
+		return int(math.Round(float64(score) * 1.30))
+	default:
+		return score
+	}
+}
+
+func formatVarianceEvidence(hist *learner.KeyHistory, cls Classification) string {
+	switch {
+	case hist.DifferedSamples == 0:
+		return fmt.Sprintf("historically identical across envs (0/%d commits)", hist.TotalSamples)
+	case cls == ClassAccidentalDrift:
+		return fmt.Sprintf("rarely differs across envs (%d/%d commits)", hist.DifferedSamples, hist.TotalSamples)
+	case cls == ClassExpected:
+		return fmt.Sprintf("historically differs across envs (%d/%d commits)", hist.DifferedSamples, hist.TotalSamples)
+	default:
+		return fmt.Sprintf("intermittently differs across envs (%d/%d commits)", hist.DifferedSamples, hist.TotalSamples)
+	}
+}
+
+func computeChurnBoost(hist *learner.KeyHistory) (int, []string) {
+	var reasons []string
+	boost := 0
+
+	if hist.RevertCount > 0 {
+		b := hist.RevertCount * 15
+		if b > 30 {
+			b = 30
+		}
+		boost += b
+		if hist.RevertCount == 1 {
+			reasons = append(reasons, "touched in 1 revert")
+		} else {
+			reasons = append(reasons, fmt.Sprintf("touched in %d reverts", hist.RevertCount))
+		}
+	}
+
+	if hist.HotfixCount > 0 {
+		b := hist.HotfixCount * 10
+		if b > 20 {
+			b = 20
+		}
+		boost += b
+		if hist.HotfixCount == 1 {
+			reasons = append(reasons, "touched in 1 hotfix")
+		} else {
+			reasons = append(reasons, fmt.Sprintf("touched in %d hotfixes", hist.HotfixCount))
+		}
+	}
+
+	if hist.RapidFollowUpCount > 0 {
+		b := hist.RapidFollowUpCount * 8
+		if b > 16 {
+			b = 16
+		}
+		boost += b
+		if hist.RapidFollowUpCount == 1 {
+			reasons = append(reasons, "1 rapid follow-up edit within 48h")
+		} else {
+			reasons = append(reasons, fmt.Sprintf("%d rapid follow-up edits within 48h", hist.RapidFollowUpCount))
+		}
+	}
+
+	if boost > 35 {
+		boost = 35
+	}
+	return boost, reasons
 }
 
 func matchPrior(tokens []string) (*priorRule, string) {
@@ -542,16 +655,6 @@ func severityForScore(score int) Severity {
 	default:
 		return SeverityLow
 	}
-}
-
-func classifyV1(score int, isExpected bool) Classification {
-	if isExpected && score < 25 {
-		return ClassExpected
-	}
-	if score >= 65 {
-		return ClassAccidentalDrift
-	}
-	return ClassSuspicious
 }
 
 func hasAny(set map[string]struct{}, keys ...string) bool {

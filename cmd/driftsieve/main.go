@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/chandanasrividya99/driftsieve/internal/differ"
+	"github.com/chandanasrividya99/driftsieve/internal/learner"
 	"github.com/chandanasrividya99/driftsieve/internal/report"
 	"github.com/chandanasrividya99/driftsieve/internal/scorer"
 )
@@ -56,8 +57,10 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 
 func newDiffCmd(stdout io.Writer) *cobra.Command {
 	var (
-		formatStr   string
-		failOnRisk  int
+		formatStr    string
+		failOnRisk   int
+		noGit        bool
+		historyLimit int
 	)
 
 	cmd := &cobra.Command{
@@ -75,12 +78,26 @@ func newDiffCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("invalid --fail-on-risk value %d: must be between 0 and 100", failOnRisk)
 			}
 
+			if !noGit && historyLimit < 1 {
+				return fmt.Errorf("invalid --history-limit value %d: must be >= 1", historyLimit)
+			}
+
 			diffRes, err := differ.CompareDirs(args)
 			if err != nil {
 				return fmt.Errorf("compare environments: %w", err)
 			}
 
-			scoredRes := scorer.ScoreAll(diffRes)
+			var history *learner.Result
+			if !noGit && len(diffRes.Diffs) > 0 {
+				learned, err := learner.Learn(args, diffRes.Diffs, learner.Options{
+					HistoryLimit: historyLimit,
+				})
+				if err == nil {
+					history = learned
+				}
+			}
+
+			scoredRes := scorer.ScoreAllWithHistory(diffRes, history)
 
 			if err := report.Render(stdout, scoredRes, format); err != nil {
 				return fmt.Errorf("render report: %w", err)
@@ -102,6 +119,8 @@ func newDiffCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringVarP(&formatStr, "format", "f", string(report.FormatTable), "Output format: table, md, or json")
 	cmd.Flags().IntVar(&failOnRisk, "fail-on-risk", -1, "Exit with non-zero status if any diff has risk score >= threshold (0-100)")
+	cmd.Flags().BoolVar(&noGit, "no-git", false, "Disable git history learning and use v1 risk priors only")
+	cmd.Flags().IntVar(&historyLimit, "history-limit", learner.DefaultHistoryLimit, "Maximum number of git commits touching the target directories to inspect")
 
 	return cmd
 }
