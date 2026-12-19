@@ -173,3 +173,62 @@ func TestDiffCommandGitAndNoGitFlags(t *testing.T) {
 		t.Fatalf("expected error for --history-limit 0, got nil")
 	}
 }
+
+func TestDiffCommandCodeRootFlag(t *testing.T) {
+	root := t.TempDir()
+	devDir := filepath.Join(root, "envs", "dev")
+	prodDir := filepath.Join(root, "envs", "prod")
+	apiDir := filepath.Join(root, "services", "api")
+	workerDir := filepath.Join(root, "services", "worker")
+
+	for _, d := range []string{devDir, prodDir, apiDir, workerDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(devDir, "db.properties"), []byte("db.pool.maxSize=25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "db.properties"), []byte("db.pool.maxSize=3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(apiDir, "server.go"), []byte(`package api
+const poolKey = "DB_POOL_MAX_SIZE"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workerDir, "jobs.py"), []byte(`MAX = config.get("db.pool.maxSize")
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := execute(
+		[]string{"diff", devDir, prodDir, "--no-git", "--code-root", filepath.Join(root, "services"), "--format", "md"},
+		&stdout,
+		&stderr,
+	)
+	if err != nil {
+		t.Fatalf("execute with --code-root error: %v", err)
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"Blast Radius",
+		"2 services (api, worker)",
+		"referenced by 2 services (api, worker)",
+		"<details>",
+		"`api/server.go`",
+		"`worker/jobs.py`",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q\n--- output ---\n%s", want, out)
+		}
+	}
+
+	// Non-existent --code-root returns an error.
+	var badOut, badErr bytes.Buffer
+	if err := execute([]string{"diff", devDir, prodDir, "--no-git", "--code-root", filepath.Join(root, "nope")}, &badOut, &badErr); err == nil {
+		t.Fatalf("expected error for missing --code-root, got nil")
+	}
+}

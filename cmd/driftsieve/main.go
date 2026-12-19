@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/chandanasrividya99/driftsieve/internal/differ"
+	"github.com/chandanasrividya99/driftsieve/internal/graph"
 	"github.com/chandanasrividya99/driftsieve/internal/learner"
 	"github.com/chandanasrividya99/driftsieve/internal/report"
 	"github.com/chandanasrividya99/driftsieve/internal/scorer"
@@ -61,6 +62,7 @@ func newDiffCmd(stdout io.Writer) *cobra.Command {
 		failOnRisk   int
 		noGit        bool
 		historyLimit int
+		codeRoots    []string
 	)
 
 	cmd := &cobra.Command{
@@ -97,7 +99,16 @@ func newDiffCmd(stdout io.Writer) *cobra.Command {
 				}
 			}
 
-			scoredRes := scorer.ScoreAllWithHistory(diffRes, history)
+			var depGraph *graph.Result
+			if len(codeRoots) > 0 {
+				scanned, err := graph.Scan(codeRoots, args, diffRes.Diffs)
+				if err != nil {
+					return fmt.Errorf("scan code roots: %w", err)
+				}
+				depGraph = scanned
+			}
+
+			scoredRes := scorer.ScoreAllWithSignals(diffRes, history, depGraph)
 
 			if err := report.Render(stdout, scoredRes, format); err != nil {
 				return fmt.Errorf("render report: %w", err)
@@ -121,6 +132,7 @@ func newDiffCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().IntVar(&failOnRisk, "fail-on-risk", -1, "Exit with non-zero status if any diff has risk score >= threshold (0-100)")
 	cmd.Flags().BoolVar(&noGit, "no-git", false, "Disable git history learning and use v1 risk priors only")
 	cmd.Flags().IntVar(&historyLimit, "history-limit", learner.DefaultHistoryLimit, "Maximum number of git commits touching the target directories to inspect")
+	cmd.Flags().StringArrayVar(&codeRoots, "code-root", nil, "Source code root directory to scan for config blast radius (repeatable)")
 
 	return cmd
 }

@@ -21,6 +21,10 @@ inputs:
     description: 'Maximum number of git commits touching the target directories to inspect'
     required: false
     default: '100'
+  code-root:
+    description: 'Optional space-separated list of source code root directories to scan for config blast radius'
+    required: false
+    default: ''
   comment:
     description: 'Post or update a sticky PR comment with the DriftSieve report (true/false)'
     required: false
@@ -67,6 +71,7 @@ runs:
         INPUT_FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
         INPUT_NO_GIT: ${{ inputs.no-git }}
         INPUT_HISTORY_LIMIT: ${{ inputs.history-limit }}
+        INPUT_CODE_ROOT: ${{ inputs.code-root }}
       run: |
         set -euo pipefail
 
@@ -82,6 +87,12 @@ runs:
         fi
         if [ -n "$INPUT_FAIL_ON_RISK" ]; then
           cmd+=("--fail-on-risk" "$INPUT_FAIL_ON_RISK")
+        fi
+        if [ -n "$INPUT_CODE_ROOT" ]; then
+          read -r -a code_roots <<< "$INPUT_CODE_ROOT"
+          for cr in "${code_roots[@]}"; do
+            cmd+=("--code-root" "$cr")
+          done
         fi
 
         set +e

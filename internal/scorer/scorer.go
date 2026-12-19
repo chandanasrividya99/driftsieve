@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/chandanasrividya99/driftsieve/internal/differ"
+	"github.com/chandanasrividya99/driftsieve/internal/graph"
 	"github.com/chandanasrividya99/driftsieve/internal/learner"
 )
 
@@ -39,12 +40,14 @@ type ScoredDiff struct {
 	Classification Classification      `json:"classification"`
 	Reason         string              `json:"reason"`
 	History        *learner.KeyHistory `json:"history,omitempty"`
+	BlastRadius    *graph.BlastRadius  `json:"blastRadius,omitempty"`
 }
 
 // Result holds ordered environment names and diffs sorted from highest risk to lowest.
 type Result struct {
-	Environments []string     `json:"environments"`
-	Diffs        []ScoredDiff `json:"diffs"`
+	Environments   []string     `json:"environments"`
+	HasBlastRadius bool         `json:"hasBlastRadius,omitempty"`
+	Diffs          []ScoredDiff `json:"diffs"`
 }
 
 type priorRule struct {
@@ -128,22 +131,33 @@ var builtInPriors = []priorRule{
 // ScoreAll evaluates every diff in res using built-in risk priors (v1 mode, without git history)
 // and returns them sorted by Score descending, then File and Key ascending.
 func ScoreAll(res *differ.Result) *Result {
-	return ScoreAllWithHistory(res, nil)
+	return ScoreAllWithSignals(res, nil, nil)
 }
 
 // ScoreAllWithHistory evaluates every diff in res combining built-in priors with learned git history.
 // When history is nil or unavailable, it degrades cleanly to v1 heuristic scoring.
 func ScoreAllWithHistory(res *differ.Result, history *learner.Result) *Result {
+	return ScoreAllWithSignals(res, history, nil)
+}
+
+// ScoreAllWithSignals evaluates every diff in res combining built-in priors, learned git history,
+// and static config-to-code blast radius signals.
+func ScoreAllWithSignals(res *differ.Result, history *learner.Result, depGraph *graph.Result) *Result {
 	if res == nil {
 		return &Result{}
 	}
+	hasBlastRadius := depGraph != nil && depGraph.Scanned
 	scored := make([]ScoredDiff, 0, len(res.Diffs))
 	for _, d := range res.Diffs {
 		var keyHist *learner.KeyHistory
 		if history != nil && history.Available {
 			keyHist = history.Lookup(d.File, d.Key)
 		}
-		scored = append(scored, ScoreDiffWithHistory(d, res.Environments, keyHist))
+		var br *graph.BlastRadius
+		if hasBlastRadius {
+			br = depGraph.Lookup(d.File, d.Key)
+		}
+		scored = append(scored, ScoreDiffWithSignals(d, res.Environments, keyHist, br))
 	}
 	sort.Slice(scored, func(i, j int) bool {
 		if scored[i].Score != scored[j].Score {
@@ -155,19 +169,26 @@ func ScoreAllWithHistory(res *differ.Result, history *learner.Result) *Result {
 		return scored[i].Key < scored[j].Key
 	})
 	return &Result{
-		Environments: append([]string(nil), res.Environments...),
-		Diffs:        scored,
+		Environments:   append([]string(nil), res.Environments...),
+		HasBlastRadius: hasBlastRadius,
+		Diffs:          scored,
 	}
 }
 
 // ScoreDiff computes a v1 0-100 risk score, severity, classification, and explanation for a single diff.
 func ScoreDiff(d differ.Diff, envs []string) ScoredDiff {
-	return ScoreDiffWithHistory(d, envs, nil)
+	return ScoreDiffWithSignals(d, envs, nil, nil)
 }
 
 // ScoreDiffWithHistory computes a 0-100 risk score combining built-in priors, v1 semantic signals,
 // classification multipliers, and git history signals (variance ratio, reverts, hotfixes, rapid churn).
 func ScoreDiffWithHistory(d differ.Diff, envs []string, hist *learner.KeyHistory) ScoredDiff {
+	return ScoreDiffWithSignals(d, envs, hist, nil)
+}
+
+// ScoreDiffWithSignals computes a 0-100 risk score combining all 3 signals:
+// built-in priors, learned git history, and static config-to-code blast radius.
+func ScoreDiffWithSignals(d differ.Diff, envs []string, hist *learner.KeyHistory, br *graph.BlastRadius) ScoredDiff {
 	tokens := tokenizeKey(d.Key)
 	rule, matchedToken := matchPrior(tokens)
 
@@ -235,6 +256,20 @@ func ScoreDiffWithHistory(d differ.Diff, envs []string, hist *learner.KeyHistory
 		reasons = append(reasons, churnReasons...)
 	}
 
+	// Phase 3: Apply static config-to-code blast radius boost.
+	var attachedBR *graph.BlastRadius
+	if br != nil && len(br.AffectedServices) > 0 {
+		brBoost, brReason := computeBlastRadiusBoost(br, classification)
+		score += brBoost
+		if brReason != "" {
+			reasons = append(reasons, brReason)
+		}
+		brCopy := *br
+		brCopy.AffectedServices = append([]string(nil), br.AffectedServices...)
+		brCopy.AffectedFiles = append([]string(nil), br.AffectedFiles...)
+		attachedBR = &brCopy
+	}
+
 	score = clampScore(score)
 	severity := severityForScore(score)
 
@@ -251,7 +286,54 @@ func ScoreDiffWithHistory(d differ.Diff, envs []string, hist *learner.KeyHistory
 		Classification: classification,
 		Reason:         strings.Join(reasons, "; "),
 		History:        attachedHist,
+		BlastRadius:    attachedBR,
 	}
+}
+
+func computeBlastRadiusBoost(br *graph.BlastRadius, cls Classification) (int, string) {
+	if br == nil || len(br.AffectedServices) == 0 {
+		return 0, ""
+	}
+	svcCount := len(br.AffectedServices)
+	fileCount := len(br.AffectedFiles)
+
+	var boost int
+	switch {
+	case svcCount == 1 && fileCount <= 1:
+		boost = 4
+	case svcCount == 1:
+		boost = 8
+	case svcCount == 2:
+		boost = 12
+	case svcCount == 3:
+		boost = 20
+	default:
+		boost = 25
+	}
+
+	if cls == ClassExpected {
+		boost = int(math.Round(float64(boost) * 0.25))
+	}
+
+	svcList := formatServiceList(br.AffectedServices, 5)
+	var reason string
+	if svcCount == 1 {
+		if fileCount > 1 {
+			reason = fmt.Sprintf("referenced by 1 service (%s) across %d files", svcList, fileCount)
+		} else {
+			reason = fmt.Sprintf("referenced by 1 service (%s)", svcList)
+		}
+	} else {
+		reason = fmt.Sprintf("referenced by %d services (%s)", svcCount, svcList)
+	}
+	return boost, reason
+}
+
+func formatServiceList(services []string, maxShow int) string {
+	if len(services) <= maxShow {
+		return strings.Join(services, ", ")
+	}
+	return fmt.Sprintf("%s, +%d more", strings.Join(services[:maxShow], ", "), len(services)-maxShow)
 }
 
 func applyClassificationMultiplier(score int, cls Classification) int {

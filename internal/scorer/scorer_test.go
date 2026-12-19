@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/chandanasrividya99/driftsieve/internal/differ"
+	"github.com/chandanasrividya99/driftsieve/internal/graph"
 	"github.com/chandanasrividya99/driftsieve/internal/learner"
 )
 
@@ -378,6 +379,80 @@ func TestScoreDiffWithHistory(t *testing.T) {
 				if got.Score != v1.Score {
 					t.Errorf("expected history-adjusted score (%d) == v1 score (%d)", got.Score, v1.Score)
 				}
+			}
+			for _, part := range tc.wantReasonParts {
+				if !strings.Contains(got.Reason, part) {
+					t.Errorf("Reason %q missing %q", got.Reason, part)
+				}
+			}
+		})
+	}
+}
+
+func TestScoreDiffWithBlastRadius(t *testing.T) {
+	envs := []string{"dev", "staging", "prod"}
+
+	tests := []struct {
+		name            string
+		diff            differ.Diff
+		br              *graph.BlastRadius
+		wantScoreDelta  int // minimum increase over score without blast radius
+		wantReasonParts []string
+	}{
+		{
+			name: "multi-service blast radius boosts risk score and lists affected services",
+			diff: differ.Diff{
+				File: "app.json",
+				Key:  "cache.ttl",
+				Type: differ.DiffChanged,
+				Values: map[string]*string{
+					"dev":     strPtr("60s"),
+					"staging": strPtr("120s"),
+					"prod":    strPtr("300s"),
+				},
+			},
+			br: &graph.BlastRadius{
+				AffectedServices: []string{"api", "billing", "worker"},
+				AffectedFiles:    []string{"api/cache.go", "billing/cache.ts", "worker/cache.py"},
+				ReferenceCount:   4,
+				FanOutScore:      80,
+			},
+			wantScoreDelta:  20,
+			wantReasonParts: []string{"referenced by 3 services (api, billing, worker)"},
+		},
+		{
+			name: "expected variance key gets modest blast radius boost while keeping low risk",
+			diff: differ.Diff{
+				File: "app.json",
+				Key:  "api.baseUrl",
+				Type: differ.DiffChanged,
+				Values: map[string]*string{
+					"dev":     strPtr("https://dev.example.com"),
+					"staging": strPtr("https://staging.example.com"),
+					"prod":    strPtr("https://api.example.com"),
+				},
+			},
+			br: &graph.BlastRadius{
+				AffectedServices: []string{"api", "worker"},
+				AffectedFiles:    []string{"api/client.go", "worker/client.py"},
+				ReferenceCount:   2,
+				FanOutScore:      55,
+			},
+			wantScoreDelta:  1,
+			wantReasonParts: []string{"referenced by 2 services (api, worker)"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base := ScoreDiff(tc.diff, envs)
+			got := ScoreDiffWithSignals(tc.diff, envs, nil, tc.br)
+
+			if got.Score-base.Score < tc.wantScoreDelta {
+				t.Errorf("Score delta = %d (base %d -> %d), want >= %d", got.Score-base.Score, base.Score, got.Score, tc.wantScoreDelta)
+			}
+			if got.BlastRadius == nil || len(got.BlastRadius.AffectedServices) != len(tc.br.AffectedServices) {
+				t.Errorf("BlastRadius not attached properly: %#v", got.BlastRadius)
 			}
 			for _, part := range tc.wantReasonParts {
 				if !strings.Contains(got.Reason, part) {

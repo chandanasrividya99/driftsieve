@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/chandanasrividya99/driftsieve/internal/differ"
+	"github.com/chandanasrividya99/driftsieve/internal/graph"
 	"github.com/chandanasrividya99/driftsieve/internal/scorer"
 )
 
@@ -183,6 +184,68 @@ func TestRenderFormats(t *testing.T) {
 				}
 				if parsed.Summary.TotalDiffs != len(tc.res.Diffs) {
 					t.Errorf("JSON Summary.TotalDiffs = %d, want %d", parsed.Summary.TotalDiffs, len(tc.res.Diffs))
+				}
+			}
+		})
+	}
+}
+
+func TestRenderWithBlastRadius(t *testing.T) {
+	res := sampleResult()
+	res.HasBlastRadius = true
+	res.Diffs[0].BlastRadius = &graph.BlastRadius{
+		AffectedServices: []string{"api", "billing", "worker"},
+		AffectedFiles:    []string{"api/server.go", "billing/database.ts", "worker/consumer.py"},
+		ReferenceCount:   4,
+		FanOutScore:      80,
+	}
+
+	tests := []struct {
+		name         string
+		format       Format
+		wantContains []string
+	}{
+		{
+			name:   "markdown includes Blast Radius column and details section",
+			format: FormatMarkdown,
+			wantContains: []string{
+				"| Risk | Class | File | Key | Type | dev | staging | prod | Blast Radius | Reason |",
+				"3 services (api, billing, worker)",
+				"<details>",
+				"Blast Radius Details",
+				"`api/server.go`",
+				"`billing/database.ts`",
+			},
+		},
+		{
+			name:   "table includes BLAST RADIUS column",
+			format: FormatTable,
+			wantContains: []string{
+				"BLAST RADIUS",
+				"3 services (api, billing, worker)",
+			},
+		},
+		{
+			name:   "json includes blastRadius and summary affectedServices",
+			format: FormatJSON,
+			wantContains: []string{
+				`"affectedServices"`,
+				`"fanOutScore": 80`,
+				`"api/server.go"`,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := Render(&buf, res, tc.format); err != nil {
+				t.Fatalf("Render error: %v", err)
+			}
+			out := buf.String()
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\n--- output ---\n%s", sub, out)
 				}
 			}
 		})

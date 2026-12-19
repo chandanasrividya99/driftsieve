@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/chandanasrividya99/driftsieve/internal/graph"
 	"github.com/chandanasrividya99/driftsieve/internal/scorer"
 )
 
@@ -35,12 +37,13 @@ func ParseFormat(raw string) (Format, error) {
 
 // Summary aggregates top-level risk metrics for a report.
 type Summary struct {
-	TotalDiffs int `json:"totalDiffs"`
-	MaxRisk    int `json:"maxRisk"`
-	Critical   int `json:"critical"`
-	High       int `json:"high"`
-	Medium     int `json:"medium"`
-	Low        int `json:"low"`
+	TotalDiffs       int      `json:"totalDiffs"`
+	MaxRisk          int      `json:"maxRisk"`
+	Critical         int      `json:"critical"`
+	High             int      `json:"high"`
+	Medium           int      `json:"medium"`
+	Low              int      `json:"low"`
+	AffectedServices []string `json:"affectedServices,omitempty"`
 }
 
 // JSONReport is the serialized payload emitted for --format json.
@@ -57,6 +60,7 @@ func Summarize(res *scorer.Result) Summary {
 		return s
 	}
 	s.TotalDiffs = len(res.Diffs)
+	svcSet := make(map[string]struct{})
 	for _, d := range res.Diffs {
 		if d.Score > s.MaxRisk {
 			s.MaxRisk = d.Score
@@ -71,6 +75,18 @@ func Summarize(res *scorer.Result) Summary {
 		default:
 			s.Low++
 		}
+		if d.BlastRadius != nil {
+			for _, svc := range d.BlastRadius.AffectedServices {
+				svcSet[svc] = struct{}{}
+			}
+		}
+	}
+	if len(svcSet) > 0 {
+		s.AffectedServices = make([]string, 0, len(svcSet))
+		for svc := range svcSet {
+			s.AffectedServices = append(s.AffectedServices, svc)
+		}
+		sort.Strings(s.AffectedServices)
 	}
 	return s
 }
@@ -122,6 +138,9 @@ func renderTable(w io.Writer, res *scorer.Result) error {
 	for _, env := range res.Environments {
 		headers = append(headers, strings.ToUpper(env))
 	}
+	if res.HasBlastRadius {
+		headers = append(headers, "BLAST RADIUS")
+	}
 	headers = append(headers, "REASON")
 	if _, err := fmt.Fprintln(tw, strings.Join(headers, "\t")); err != nil {
 		return fmt.Errorf("write table columns: %w", err)
@@ -145,6 +164,9 @@ func renderTable(w io.Writer, res *scorer.Result) error {
 		}
 		for _, env := range res.Environments {
 			row = append(row, formatTableValue(d.Values[env]))
+		}
+		if res.HasBlastRadius {
+			row = append(row, formatBlastRadiusCell(d.BlastRadius, "-"))
 		}
 		row = append(row, d.Reason)
 		if _, err := fmt.Fprintln(tw, strings.Join(row, "\t")); err != nil {
@@ -194,6 +216,9 @@ func renderMarkdown(w io.Writer, res *scorer.Result) error {
 	for _, env := range res.Environments {
 		headers = append(headers, escapeMarkdownCell(env))
 	}
+	if res.HasBlastRadius {
+		headers = append(headers, "Blast Radius")
+	}
 	headers = append(headers, "Reason")
 
 	aligns := make([]string, len(headers))
@@ -208,6 +233,7 @@ func renderMarkdown(w io.Writer, res *scorer.Result) error {
 		return fmt.Errorf("write markdown table separator: %w", err)
 	}
 
+	var referenced []scorer.ScoredDiff
 	for _, d := range res.Diffs {
 		row := []string{
 			fmt.Sprintf("**%d** (%s)", d.Score, d.Severity),
@@ -219,13 +245,68 @@ func renderMarkdown(w io.Writer, res *scorer.Result) error {
 		for _, env := range res.Environments {
 			row = append(row, formatMarkdownValue(d.Values[env]))
 		}
+		if res.HasBlastRadius {
+			row = append(row, escapeMarkdownCell(formatBlastRadiusCell(d.BlastRadius, "—")))
+			if d.BlastRadius != nil && len(d.BlastRadius.AffectedFiles) > 0 {
+				referenced = append(referenced, d)
+			}
+		}
 		row = append(row, escapeMarkdownCell(d.Reason))
 		if _, err := fmt.Fprintf(w, "| %s |\n", strings.Join(row, " | ")); err != nil {
 			return fmt.Errorf("write markdown table row: %w", err)
 		}
 	}
 
+	if res.HasBlastRadius && len(referenced) > 0 {
+		if _, err := fmt.Fprintln(w); err != nil {
+			return fmt.Errorf("write blast radius details spacer: %w", err)
+		}
+		if _, err := fmt.Fprintln(w, "<details>"); err != nil {
+			return fmt.Errorf("write details open: %w", err)
+		}
+		if _, err := fmt.Fprintln(w, "<summary>Blast Radius Details (affected code files)</summary>"); err != nil {
+			return fmt.Errorf("write details summary: %w", err)
+		}
+		if _, err := fmt.Fprintln(w); err != nil {
+			return fmt.Errorf("write details newline: %w", err)
+		}
+		for _, d := range referenced {
+			fileCodes := make([]string, len(d.BlastRadius.AffectedFiles))
+			for i, f := range d.BlastRadius.AffectedFiles {
+				fileCodes[i] = formatMarkdownCode(f)
+			}
+			if _, err := fmt.Fprintf(w, "- %s (%s): %s\n",
+				formatMarkdownCode(d.Key),
+				formatBlastRadiusCell(d.BlastRadius, ""),
+				strings.Join(fileCodes, ", "),
+			); err != nil {
+				return fmt.Errorf("write blast radius detail item: %w", err)
+			}
+		}
+		if _, err := fmt.Fprintln(w); err != nil {
+			return fmt.Errorf("write details close newline: %w", err)
+		}
+		if _, err := fmt.Fprintln(w, "</details>"); err != nil {
+			return fmt.Errorf("write details close: %w", err)
+		}
+	}
+
 	return nil
+}
+
+func formatBlastRadiusCell(br *graph.BlastRadius, empty string) string {
+	if br == nil || len(br.AffectedServices) == 0 {
+		return empty
+	}
+	svcs := br.AffectedServices
+	svcText := strings.Join(svcs, ", ")
+	if len(svcs) > 4 {
+		svcText = fmt.Sprintf("%s, +%d more", strings.Join(svcs[:4], ", "), len(svcs)-4)
+	}
+	if len(svcs) == 1 {
+		return fmt.Sprintf("1 service (%s)", svcText)
+	}
+	return fmt.Sprintf("%d services (%s)", len(svcs), svcText)
 }
 
 func renderJSON(w io.Writer, res *scorer.Result) error {
