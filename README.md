@@ -8,7 +8,10 @@
 
 > **Argo CD / `helm diff` tell you what changed; DriftSieve tells you whether it matters.**
 
-![DriftSieve PR Comment](docs/images/pr-comment.png)
+<p align="center">
+  <img src="docs/images/pr-comment.png" alt="DriftSieve PR Comment" width="500">
+</p>
+
 
 ### Try it in 10 seconds
 
@@ -18,7 +21,7 @@ git clone https://github.com/chandanasrividya99/driftsieve.git && cd driftsieve
 driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --code-root testdata/services
 ```
 
-DriftSieve is a lightweight Go CLI and drop-in GitHub Action that semantically compares configuration files (`.yaml`, `.yml`, `.json`, `.properties` — including multi-document Kubernetes manifests) across 2–N environments, separates **expected environment variance** from **accidental drift**, and assigns an explainable **0–100 risk score** to every difference.
+DriftSieve is a lightweight Go CLI and drop-in GitHub Action that semantically compares configuration files (`.yaml`, `.yml`, `.json`, `.properties`, `.toml`, `.env` / `.env.*` — including multi-document Kubernetes manifests) across 2–N environment directories or Git branches, separates **expected environment variance** from **accidental drift**, and assigns an explainable **0–100 risk score** to every difference.
 
 ---
 
@@ -62,6 +65,12 @@ Compare 2–N environment directories (terminal table output by default):
 driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod
 ```
 
+Compare 2–N Git branches directly without checking them out or touching your working tree:
+
+```bash
+driftsieve diff --branches dev,staging,prod --path config/ --code-root services
+```
+
 Include static config-to-code Blast Radius scanning and emit a GitHub PR Markdown report:
 
 ```bash
@@ -84,6 +93,8 @@ driftsieve diff envs/dev envs/staging envs/prod \
 
 | Flag | Default | Description |
 | --- | --- | --- |
+| `--branches` | none | Comma-separated list of 2–N git branches to compare without checking them out |
+| `--path` | repo root | Optional subdirectory inside each branch to compare (only valid with `--branches`) |
 | `-f, --format` | `table` | Output format: `table`, `md`, or `json` |
 | `--fail-on-risk` | disabled | Exit with code `2` if any diff has risk score `>= threshold` (`0–100`) |
 | `--history-limit` | `100` | Max git commits touching target directories to mine for historical variance & churn |
@@ -117,6 +128,9 @@ jobs:
       - uses: chandanasrividya99/driftsieve@main
         with:
           dirs: envs/dev envs/staging envs/prod
+          # Or compare git branches instead of directories:
+          # branches: dev,staging,prod
+          # path: config
           code-root: services
           format: md
           fail-on-risk: '70'

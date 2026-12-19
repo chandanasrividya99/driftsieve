@@ -2,6 +2,7 @@ package differ
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -193,5 +194,61 @@ func TestCompareDirs(t *testing.T) {
 	}
 	if res.Diffs[0].Key != "timeout" || res.Diffs[0].Type != DiffChanged {
 		t.Errorf("unexpected diff: %#v", res.Diffs[0])
+	}
+}
+
+func TestCompareBranches(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runGit("init", "-b", "dev")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+
+	write("cfg/app.toml", "[database.pool]\nmax_size = 25\n")
+	write("cfg/.env", "API_URL=https://dev.example.com\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "dev")
+
+	runGit("checkout", "-b", "staging")
+	write("cfg/app.toml", "[database.pool]\nmax_size = 25\n")
+	write("cfg/.env", "API_URL=https://staging.example.com\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "staging")
+
+	runGit("checkout", "-b", "prod")
+	write("cfg/app.toml", "[database.pool]\nmax_size = 3\n")
+	write("cfg/.env", "API_URL=https://api.example.com\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "prod")
+
+	runGit("checkout", "dev")
+
+	res, err := CompareBranches(repo, []string{"dev", "staging", "prod"}, "cfg")
+	if err != nil {
+		t.Fatalf("CompareBranches error: %v", err)
+	}
+	if !reflect.DeepEqual(res.Environments, []string{"dev", "staging", "prod"}) {
+		t.Errorf("Environments = %v, want [dev staging prod]", res.Environments)
+	}
+	if len(res.Diffs) != 2 {
+		t.Fatalf("got %d diffs, want 2: %#v", len(res.Diffs), res.Diffs)
 	}
 }

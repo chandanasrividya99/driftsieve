@@ -232,3 +232,144 @@ const poolKey = "DB_POOL_MAX_SIZE"
 		t.Fatalf("expected error for missing --code-root, got nil")
 	}
 }
+
+func TestDiffCommandBranchesMode(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runGit("init", "-b", "dev")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+
+	// Mock service code on current branch (for --code-root blast radius).
+	write("services/api/db.go", `package api
+const maxPool = "DATABASE_POOL_MAX_SIZE"
+`)
+	write("services/worker/db.py", `POOL = config.get("database.pool.max_size")
+`)
+
+	// Branch dev
+	write("config/app.toml", "[database.pool]\nmax_size = 25\n[http]\ntimeout = \"5s\"\n")
+	write("config/.env", "export API_URL=https://dev.example.com\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "dev config")
+
+	// Branch staging
+	runGit("checkout", "-b", "staging")
+	write("config/app.toml", "[database.pool]\nmax_size = 25\n[http]\ntimeout = \"5s\"\n")
+	write("config/.env", "export API_URL=https://staging.example.com\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "staging config")
+
+	// Branch prod (accidental drift on database.pool.max_size and http.timeout)
+	runGit("checkout", "-b", "prod")
+	write("config/app.toml", "[database.pool]\nmax_size = 3\n[http]\ntimeout = \"60s\"\n")
+	write("config/.env", "export API_URL=https://api.example.com\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "prod config")
+
+	// Return to dev to prove --branches never checks out staging/prod.
+	runGit("checkout", "dev")
+
+	servicesRoot := filepath.Join(repo, "services")
+
+	tests := []struct {
+		name            string
+		args            []string
+		wantErr         bool
+		wantRiskErr     bool
+		wantOutContains []string
+	}{
+		{
+			name: "compare dev staging prod branches with path and code-root",
+			args: []string{
+				"diff",
+				"--branches", "dev,staging,prod",
+				"--path", "config",
+				"--code-root", servicesRoot,
+				"--format", "md",
+			},
+			wantOutContains: []string{
+				"`dev`, `staging`, `prod`",
+				"`database.pool.max_size`",
+				"`http.timeout`",
+				"`API_URL`",
+				"2 services (api, worker)",
+			},
+		},
+		{
+			name: "branches mode respects fail-on-risk",
+			args: []string{
+				"diff",
+				"--branches", "dev,staging,prod",
+				"--path", "config",
+				"--fail-on-risk", "70",
+				"--format", "table",
+			},
+			wantErr:         true,
+			wantRiskErr:     true,
+			wantOutContains: []string{"database.pool.max_size"},
+		},
+		{
+			name:    "single branch returns error",
+			args:    []string{"diff", "--branches", "dev"},
+			wantErr: true,
+		},
+		{
+			name:    "mixing branches and positional dirs returns error",
+			args:    []string{"diff", "--branches", "dev,prod", repo, repo},
+			wantErr: true,
+		},
+		{
+			name:    "path without branches returns error",
+			args:    []string{"diff", "--path", "config", repo, repo},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := executeInDir(repo, tc.args, &stdout, &stderr)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (stdout: %s)", stdout.String())
+				}
+				var rErr *riskThresholdError
+				if errors.As(err, &rErr) != tc.wantRiskErr {
+					t.Errorf("isRiskErr = %v, want %v (err: %v)", errors.As(err, &rErr), tc.wantRiskErr, err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			for _, want := range tc.wantOutContains {
+				if !strings.Contains(stdout.String(), want) {
+					t.Errorf("stdout missing %q\n--- stdout ---\n%s", want, stdout.String())
+				}
+			}
+		})
+	}
+
+	if active := runGit("rev-parse", "--abbrev-ref", "HEAD"); active != "dev" {
+		t.Errorf("active branch changed to %q, want dev", active)
+	}
+}

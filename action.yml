@@ -6,8 +6,17 @@ branding:
 
 inputs:
   dirs:
-    description: 'Space-separated list of 2-N environment directories to compare (e.g. "envs/dev envs/staging envs/prod")'
-    required: true
+    description: 'Space-separated list of 2-N environment directories to compare (e.g. "envs/dev envs/staging envs/prod"). Mutually exclusive with branches.'
+    required: false
+    default: ''
+  branches:
+    description: 'Comma-separated list of 2-N git branches to compare without checking them out (e.g. "dev,staging,prod"). Mutually exclusive with dirs.'
+    required: false
+    default: ''
+  path:
+    description: 'Optional subdirectory path within each branch to compare (only used with branches)'
+    required: false
+    default: ''
   format:
     description: 'Output format: md, table, or json'
     required: false
@@ -70,6 +79,8 @@ runs:
         BIN_PATH: ${{ runner.temp }}/driftsieve
         REPORT_PATH: ${{ runner.temp }}/driftsieve-report.txt
         INPUT_DIRS: ${{ inputs.dirs }}
+        INPUT_BRANCHES: ${{ inputs.branches }}
+        INPUT_PATH: ${{ inputs.path }}
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
         INPUT_NO_GIT: ${{ inputs.no-git }}
@@ -78,13 +89,28 @@ runs:
       run: |
         set -euo pipefail
 
-        read -r -a dir_args <<< "$INPUT_DIRS"
-        if [ "${#dir_args[@]}" -lt 2 ]; then
-          echo "::error::inputs.dirs must contain at least 2 space-separated directories"
+        if [ -n "$INPUT_BRANCHES" ] && [ -n "$INPUT_DIRS" ]; then
+          echo "::error::inputs.dirs and inputs.branches are mutually exclusive"
           exit 1
         fi
 
-        cmd=("$BIN_PATH" "diff" "${dir_args[@]}" "--format" "$INPUT_FORMAT" "--history-limit" "$INPUT_HISTORY_LIMIT")
+        cmd=("$BIN_PATH" "diff")
+        if [ -n "$INPUT_BRANCHES" ]; then
+          normalized_branches=$(echo "$INPUT_BRANCHES" | tr ' ' ',' | sed 's/,\+/,/g; s/^,//; s/,$//')
+          cmd+=("--branches" "$normalized_branches")
+          if [ -n "$INPUT_PATH" ]; then
+            cmd+=("--path" "$INPUT_PATH")
+          fi
+        else
+          read -r -a dir_args <<< "$INPUT_DIRS"
+          if [ "${#dir_args[@]}" -lt 2 ]; then
+            echo "::error::Provide either inputs.dirs (at least 2 directories) or inputs.branches (at least 2 branches)"
+            exit 1
+          fi
+          cmd+=("${dir_args[@]}")
+        fi
+
+        cmd+=("--format" "$INPUT_FORMAT" "--history-limit" "$INPUT_HISTORY_LIMIT")
         if [ "$INPUT_NO_GIT" = "true" ]; then
           cmd+=("--no-git")
         fi

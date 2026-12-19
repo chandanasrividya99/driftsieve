@@ -49,6 +49,23 @@ func CompareDirs(dirs []string) (*Result, error) {
 	return Compare(envs)
 }
 
+// CompareBranches loads 2-N git branches (optionally scoped to subdir) without modifying the
+// working tree and computes their semantic diffs.
+func CompareBranches(workDir string, branches []string, subdir string) (*Result, error) {
+	if len(branches) < 2 {
+		return nil, fmt.Errorf("at least 2 branches are required, got %d", len(branches))
+	}
+	envs := make([]*parser.EnvConfig, 0, len(branches))
+	for _, branch := range branches {
+		env, err := parser.LoadBranch(workDir, branch, subdir)
+		if err != nil {
+			return nil, fmt.Errorf("load branch %q: %w", branch, err)
+		}
+		envs = append(envs, env)
+	}
+	return Compare(envs)
+}
+
 // Compare computes semantic differences across 2-N parsed environments.
 // The first environment acts as the baseline for classifying added vs removed keys.
 func Compare(envs []*parser.EnvConfig) (*Result, error) {

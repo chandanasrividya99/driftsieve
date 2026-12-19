@@ -28,10 +28,14 @@ type EnvConfig struct {
 	Files map[string]map[string]string
 }
 
-// SupportedExtensions returns true if the filename has a supported config extension.
+// SupportedExtension returns true if the filename has a supported config format
+// (.yaml, .yml, .json, .properties, .toml, .env, or .env.*).
 func SupportedExtension(path string) bool {
+	if isEnvFile(path) {
+		return true
+	}
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".yaml", ".yml", ".json", ".properties":
+	case ".yaml", ".yml", ".json", ".properties", ".toml":
 		return true
 	default:
 		return false
@@ -100,8 +104,11 @@ func ParseFile(path string) (map[string]string, error) {
 	return ParseBytes(path, data)
 }
 
-// ParseBytes parses raw bytes according to the file extension of path.
+// ParseBytes parses raw bytes according to the file name/extension of path.
 func ParseBytes(path string, data []byte) (map[string]string, error) {
+	if isEnvFile(path) {
+		return parseDotEnv(data)
+	}
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".yaml", ".yml":
@@ -110,6 +117,8 @@ func ParseBytes(path string, data []byte) (map[string]string, error) {
 		return parseJSON(data)
 	case ".properties":
 		return parseProperties(data)
+	case ".toml":
+		return parseTOML(data)
 	default:
 		return nil, fmt.Errorf("unsupported config file extension %q", ext)
 	}
