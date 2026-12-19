@@ -1,5 +1,8 @@
 name: 'DriftSieve'
 description: 'Detect, classify, and risk-score configuration drift across environments on pull requests.'
+branding:
+  icon: 'shield'
+  color: 'blue'
 
 inputs:
   dirs:

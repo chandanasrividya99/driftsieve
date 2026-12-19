@@ -176,6 +176,12 @@ go test -v -race ./...
 go vet ./...
 ```
 
+## Roadmap & Contributing
+
+- See [ROADMAP.md](ROADMAP.md) for upcoming `v0.2` and `v1.0` milestones (`--branches` mode, `.env`/`.toml`/`.tfvars` parsers, `.driftsieve.yaml` policies, MCP server mode, and more).
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, package architecture, and testing conventions.
+- Browse open tickets or report bugs on [GitHub Issues](https://github.com/chandanasrividya99/driftsieve/issues).
+
 ## License
 
 See [LICENSE](LICENSE).
