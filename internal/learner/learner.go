@@ -21,7 +21,7 @@ const (
 	// RapidFollowUpWindow is the duration within which consecutive edits to the same key count as rapid churn.
 	RapidFollowUpWindow = 48 * time.Hour
 	// MinHistorySamples is the minimum number of sampled commits required before trusting historical variance ratios.
-	MinHistorySamples = 2
+	MinHistorySamples = 3
 	// HighVarianceThreshold is the minimum variance ratio for classifying a key as EXPECTED.
 	HighVarianceThreshold = 0.70
 	// LowVarianceThreshold is the maximum variance ratio for classifying a key as ACCIDENTAL_DRIFT.
