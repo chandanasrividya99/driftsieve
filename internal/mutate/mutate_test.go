@@ -143,3 +143,95 @@ func TestRenderReport(t *testing.T) {
 		})
 	}
 }
+
+func TestSuggestRulesPrioritizationAndKillVerification(t *testing.T) {
+	envs := []*parser.EnvConfig{
+		{
+			Name: "dev",
+			Files: map[string]map[string]string{
+				"app.json": {
+					"security.tls.enabled": "true",
+					"http.timeout":         "5s",
+					"db.pool.maxSize":      "25",
+					"db.host":              "dev-db.internal",
+					"ui.banner":            "dev",
+				},
+			},
+		},
+		{
+			Name: "prod",
+			Files: map[string]map[string]string{
+				"app.json": {
+					"security.tls.enabled": "true",
+					"http.timeout":         "5s",
+					"db.pool.maxSize":      "25",
+					"db.host":              "prod-db.internal",
+					"ui.banner":            "prod",
+				},
+			},
+		},
+	}
+
+	// Deliberately weak suite: only tests ui.banner exists, leaving all high-risk mutants surviving!
+	weakSuite := &spec.Suite{
+		Rules: []spec.Rule{
+			{Name: "banner exists", Assert: "ui.banner exists"},
+		},
+	}
+
+	res, err := RunWithOptions(weakSuite, envs, Options{SuggestRules: true, MaxSuggestions: 5})
+	if err != nil {
+		t.Fatalf("RunWithOptions error: %v", err)
+	}
+	if len(res.SuggestedRules) == 0 {
+		t.Fatalf("expected suggested rules for surviving mutants, got 0")
+	}
+
+	// Highest priority suggestion should target prod flip_bool on security.tls.enabled (priority 100).
+	if res.SuggestedRules[0].Priority < 90 {
+		t.Errorf("top suggestion priority = %d, expected >= 90 (%#v)", res.SuggestedRules[0].Priority, res.SuggestedRules[0])
+	}
+
+	// Adding all suggested rules to the suite must significantly increase the Mutation Score.
+	hardened := &spec.Suite{
+		Rules: append([]spec.Rule(nil), weakSuite.Rules...),
+	}
+	for _, s := range res.SuggestedRules {
+		hardened.Rules = append(hardened.Rules, s.Rule)
+	}
+
+	// Ready-to-paste YAML must parse cleanly via internal/spec.
+	rawYAML, err := FormatSuggestedRulesYAML(res.SuggestedRules)
+	if err != nil {
+		t.Fatalf("FormatSuggestedRulesYAML error: %v", err)
+	}
+	if _, err := spec.ParseBytes(rawYAML); err != nil {
+		t.Fatalf("suggested YAML failed spec.ParseBytes: %v\n%s", err, string(rawYAML))
+	}
+
+	after, err := Run(hardened, envs)
+	if err != nil {
+		t.Fatalf("Run(hardened) error: %v", err)
+	}
+	if after.MutationScore <= res.MutationScore {
+		t.Errorf("hardened MutationScore (%.1f%%) did not improve over baseline (%.1f%%)", after.MutationScore, res.MutationScore)
+	}
+	if after.BaselineFailed != 0 {
+		t.Errorf("hardened suite should pass baseline with 0 failures, got %d", after.BaselineFailed)
+	}
+
+	// Verify table and markdown renderers include the suggested rules block.
+	for _, fmtName := range []string{"table", "md", "json"} {
+		var buf bytes.Buffer
+		if err := RenderReport(&buf, res, fmtName); err != nil {
+			t.Fatalf("RenderReport(%q) error: %v", fmtName, err)
+		}
+		out := buf.String()
+		if fmtName != "json" && !strings.Contains(out, "Suggested Rules") {
+			t.Errorf("RenderReport(%q) missing Suggested Rules section:\n%s", fmtName, out)
+		}
+		if fmtName == "json" && !strings.Contains(out, `"suggestedRules"`) {
+			t.Errorf("RenderReport(json) missing suggestedRules field:\n%s", out)
+		}
+	}
+}

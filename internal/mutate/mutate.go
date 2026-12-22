@@ -52,19 +52,33 @@ type MutantResult struct {
 	KilledBy []string     `json:"killedBy,omitempty"`
 }
 
+// Options configures mutation testing execution.
+type Options struct {
+	// SuggestRules enables "Kill This Mutant" rule synthesis for high-risk surviving mutants.
+	SuggestRules bool
+	// MaxSuggestions limits how many suggested rules are returned (defaults to DefaultMaxSuggestedRules).
+	MaxSuggestions int
+}
+
 // Result summarizes a full mutation testing run.
 type Result struct {
-	Environments   []string       `json:"environments"`
-	TotalMutants   int            `json:"totalMutants"`
-	Killed         int            `json:"killed"`
-	Survived       int            `json:"survived"`
-	MutationScore  float64        `json:"mutationScore"`
-	BaselineFailed int            `json:"baselineFailed"`
-	Mutants        []MutantResult `json:"mutants"`
+	Environments   []string        `json:"environments"`
+	TotalMutants   int             `json:"totalMutants"`
+	Killed         int             `json:"killed"`
+	Survived       int             `json:"survived"`
+	MutationScore  float64         `json:"mutationScore"`
+	BaselineFailed int             `json:"baselineFailed"`
+	Mutants        []MutantResult  `json:"mutants"`
+	SuggestedRules []SuggestedRule `json:"suggestedRules,omitempty"`
 }
 
 // RunDirs loads 2-N environment directories and executes mutation testing against suite.
 func RunDirs(suite *spec.Suite, dirs []string) (*Result, error) {
+	return RunDirsWithOptions(suite, dirs, Options{})
+}
+
+// RunDirsWithOptions loads 2-N environment directories and runs mutation testing with opts.
+func RunDirsWithOptions(suite *spec.Suite, dirs []string, opts Options) (*Result, error) {
 	if len(dirs) == 0 {
 		return nil, fmt.Errorf("at least 1 environment directory is required")
 	}
@@ -76,12 +90,17 @@ func RunDirs(suite *spec.Suite, dirs []string) (*Result, error) {
 		}
 		envs = append(envs, env)
 	}
-	return Run(suite, envs)
+	return RunWithOptions(suite, envs, opts)
 }
 
 // Run generates targeted config mutants across envs, evaluates suite against each mutant,
 // and computes the overall Mutation Score (%).
 func Run(suite *spec.Suite, envs []*parser.EnvConfig) (*Result, error) {
+	return RunWithOptions(suite, envs, Options{})
+}
+
+// RunWithOptions runs mutation testing and optionally synthesizes ready-to-paste rules to kill surviving mutants.
+func RunWithOptions(suite *spec.Suite, envs []*parser.EnvConfig, opts Options) (*Result, error) {
 	baseline, err := eval.EvaluateSuite(suite, envs)
 	if err != nil {
 		return nil, fmt.Errorf("evaluate baseline: %w", err)
@@ -145,7 +164,7 @@ func Run(suite *spec.Suite, envs []*parser.EnvConfig) (*Result, error) {
 		envNames[i] = e.Name
 	}
 
-	return &Result{
+	res := &Result{
 		Environments:   envNames,
 		TotalMutants:   total,
 		Killed:         killedCount,
@@ -153,7 +172,11 @@ func Run(suite *spec.Suite, envs []*parser.EnvConfig) (*Result, error) {
 		MutationScore:  score,
 		BaselineFailed: baseline.Failed,
 		Mutants:        results,
-	}, nil
+	}
+	if opts.SuggestRules && survived > 0 {
+		res.SuggestedRules = suggestRulesExcludingBaselineFailures(res, envs, baseline, opts.MaxSuggestions)
+	}
+	return res, nil
 }
 
 // GenerateMutants creates deterministic, targeted config mutants for envs:
@@ -386,7 +409,19 @@ func renderMutateTable(w io.Writer, res *Result) error {
 			return err
 		}
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(res.SuggestedRules) > 0 {
+		rawYAML, err := FormatSuggestedRulesYAML(res.SuggestedRules)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "\nSuggested Rules (.driftsieve-tests.yaml) to Kill Surviving Mutants:\n\n%s", string(rawYAML)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func renderMutateMarkdown(w io.Writer, res *Result) error {
@@ -418,6 +453,16 @@ func renderMutateMarkdown(w io.Writer, res *Result) error {
 	for _, m := range survivors {
 		if _, err := fmt.Fprintf(w, "| %d | `%s` | `%s` | `%s` | `%s` | `%s` -> `%s` |\n",
 			m.ID, m.Operator, m.Env, m.File, m.Key, m.Original, m.Mutated); err != nil {
+			return err
+		}
+	}
+
+	if len(res.SuggestedRules) > 0 {
+		rawYAML, err := FormatSuggestedRulesYAML(res.SuggestedRules)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "\n### Suggested Rules to Kill Surviving Mutants\n\n```yaml\n%s```\n", string(rawYAML)); err != nil {
 			return err
 		}
 	}

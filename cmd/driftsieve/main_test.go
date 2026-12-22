@@ -446,3 +446,77 @@ func TestTestInferMutateCommands(t *testing.T) {
 		t.Fatalf("expected checkFailedError for --min-score 100, got %v", err)
 	}
 }
+
+func TestInferFromGitAndMutateSuggestRulesCLI(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(env []string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), env...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit(nil, "init", "-b", "main")
+	runGit(nil, "config", "user.name", "Test")
+	runGit(nil, "config", "user.email", "test@example.com")
+
+	devDir := filepath.Join(repo, "envs", "dev")
+	prodDir := filepath.Join(repo, "envs", "prod")
+	for _, d := range []string{devDir, prodDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	commits := []struct {
+		tls bool
+		msg string
+	}{
+		{true, "baseline"},
+		{false, "break tls"},
+		{true, `Revert "break tls"`},
+		{true, "steady"},
+	}
+	for i, c := range commits {
+		_ = os.WriteFile(filepath.Join(devDir, "app.json"), []byte(`{"security":{"tls":{"enabled":true}},"http":{"timeout":"5s"},"db":{"host":"dev-db-`+string(rune('0'+i))+`"}}`), 0o644)
+		tlsStr := "true"
+		if !c.tls {
+			tlsStr = "false"
+		}
+		_ = os.WriteFile(filepath.Join(prodDir, "app.json"), []byte(`{"security":{"tls":{"enabled":`+tlsStr+`}},"http":{"timeout":"5s"},"db":{"host":"prod-db-`+string(rune('0'+i))+`"}}`), 0o644)
+		runGit(nil, "add", ".")
+		ts := base.Add(time.Duration(i) * 24 * time.Hour).Format(time.RFC3339)
+		runGit([]string{"GIT_AUTHOR_DATE=" + ts, "GIT_COMMITTER_DATE=" + ts}, "commit", "-m", c.msg)
+	}
+
+	// 1. `driftsieve infer --from-git --commits 20` outputs annotated YAML.
+	var inferOut, inferErr bytes.Buffer
+	if err := execute([]string{"infer", devDir, prodDir, "--from-git", "--commits", "20"}, &inferOut, &inferErr); err != nil {
+		t.Fatalf("infer --from-git error: %v", err)
+	}
+	if !strings.Contains(inferOut.String(), "# support:") || !strings.Contains(inferOut.String(), "revert-correlation:") {
+		t.Errorf("infer --from-git output missing support/revert-correlation annotations:\n%s", inferOut.String())
+	}
+
+	// 2. `driftsieve mutate --suggest-rules` outputs ready-to-paste rules.
+	weakRules := filepath.Join(repo, "weak.yaml")
+	if err := os.WriteFile(weakRules, []byte("rules:\n  - name: timeout exists\n    assert: http.timeout exists\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mutOut, mutErr bytes.Buffer
+	if err := execute([]string{"mutate", devDir, prodDir, "--rules", weakRules, "--suggest-rules", "--format", "md"}, &mutOut, &mutErr); err != nil {
+		t.Fatalf("mutate --suggest-rules error: %v", err)
+	}
+	if !strings.Contains(mutOut.String(), "Suggested Rules to Kill Surviving Mutants") || !strings.Contains(mutOut.String(), "```yaml") {
+		t.Errorf("mutate --suggest-rules output missing YAML suggestions:\n%s", mutOut.String())
+	}
+
+	// 3. Invalid --commits 0 returns error.
+	var badOut, badErr bytes.Buffer
+	if err := execute([]string{"infer", devDir, prodDir, "--from-git", "--commits", "0"}, &badOut, &badErr); err == nil {
+		t.Fatalf("expected error for --commits 0, got nil")
+	}
+}

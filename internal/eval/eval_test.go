@@ -267,3 +267,116 @@ func TestRenderReportFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossFileImplies(t *testing.T) {
+	envs := []*parser.EnvConfig{
+		{
+			Name: "dev",
+			Files: map[string]map[string]string{
+				"config/app.json": {
+					"security.tls.enabled": "false",
+					"enabled":              "true",
+				},
+				"k8s/deployment.yaml": {
+					"doc[0].spec.ports[0].port": "80",
+					"enabled":                   "false",
+				},
+			},
+		},
+		{
+			Name: "staging",
+			Files: map[string]map[string]string{
+				"config/app.json": {
+					"security.tls.enabled": "true",
+					"enabled":              "true",
+				},
+				"k8s/deployment.yaml": {
+					"doc[0].spec.ports[0].port": "443",
+					"enabled":                   "true",
+				},
+			},
+		},
+		{
+			Name: "prod",
+			Files: map[string]map[string]string{
+				"config/app.json": {
+					"security.tls.enabled": "true",
+					"enabled":              "true",
+				},
+				"k8s/deployment.yaml": {
+					"doc[0].spec.ports[0].port": "80",
+					"enabled":                   "false",
+				},
+			},
+		},
+	}
+
+	tests := []struct {
+		name       string
+		rule       spec.Rule
+		wantPassed int
+		wantFailed int
+	}{
+		{
+			name: "cross-file implies with explicit file:key predicates (dev vacuous pass, staging pass, prod fail)",
+			rule: spec.Rule{
+				Name:   "tls implies port 443",
+				Assert: "config/app.json:security.tls.enabled == true implies k8s/deployment.yaml:doc[0].spec.ports[0].port == 443",
+			},
+			wantPassed: 2,
+			wantFailed: 1,
+		},
+		{
+			name: "cross-file implies with bare file:key premise and doc[0] fallback",
+			rule: spec.Rule{
+				Name:   "bare tls implies port 443",
+				Assert: "config/app.json:security.tls.enabled implies k8s/deployment.yaml:spec.ports[0].port == 443",
+			},
+			wantPassed: 2,
+			wantFailed: 1,
+		},
+		{
+			name: "cross-file implies disambiguates identical key names across two files",
+			rule: spec.Rule{
+				Name:   "app enabled implies deployment enabled",
+				Assert: "config/app.json:enabled == true implies k8s/deployment.yaml:enabled == true",
+			},
+			wantPassed: 1, // only staging has both enabled == true
+			wantFailed: 2, // dev and prod have app enabled=true but deployment enabled=false
+		},
+		{
+			name: "cross-file implies overrides rule-level file filter",
+			rule: spec.Rule{
+				Name:   "cross-file with rule file filter",
+				File:   "config/app.json",
+				Where:  `env == "staging"`,
+				Assert: "security.tls.enabled == true implies k8s/deployment.yaml:doc[0].spec.ports[0].port == 443",
+			},
+			wantPassed: 1,
+			wantFailed: 0,
+		},
+		{
+			name: "missing file on consequent fails cleanly",
+			rule: spec.Rule{
+				Name:   "missing file consequent",
+				Where:  `env == "staging"`,
+				Assert: "config/app.json:security.tls.enabled == true implies missing/file.yaml:port == 443",
+			},
+			wantPassed: 0,
+			wantFailed: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := EvaluateSuite(&spec.Suite{Rules: []spec.Rule{tc.rule}}, envs)
+			if err != nil {
+				t.Fatalf("EvaluateSuite error: %v", err)
+			}
+			if res.Passed != tc.wantPassed || res.Failed != tc.wantFailed {
+				t.Errorf("got Passed=%d Failed=%d, want Passed=%d Failed=%d\nchecks: %#v",
+					res.Passed, res.Failed, tc.wantPassed, tc.wantFailed, res.Checks)
+			}
+		})
+	}
+}

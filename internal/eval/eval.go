@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -597,6 +598,18 @@ func resolveKeyRef(raw, fileFilter string, env *parser.EnvConfig, allEnvs map[st
 }
 
 func splitEnvPrefix(expr string, allEnvs map[string]*parser.EnvConfig) (*parser.EnvConfig, string, bool) {
+	if _, _, isFileKey := splitFileKey(expr); isFileKey {
+		// Check if an explicit env prefix precedes the file:key (e.g. "staging.config/app.json:key").
+		if dot := strings.IndexByte(expr, '.'); dot > 0 && dot < len(expr)-1 {
+			if target, ok := allEnvs[expr[:dot]]; ok {
+				rest := expr[dot+1:]
+				if _, _, restIsFileKey := splitFileKey(rest); restIsFileKey {
+					return target, rest, true
+				}
+			}
+		}
+		return nil, "", false
+	}
 	dot := strings.IndexByte(expr, '.')
 	if dot <= 0 || dot == len(expr)-1 {
 		return nil, "", false
@@ -609,37 +622,29 @@ func splitEnvPrefix(expr string, allEnvs map[string]*parser.EnvConfig) (*parser.
 }
 
 // LookupKey finds key within an environment's parsed config files.
-// Supports explicit fileFilter, inline "<file>:<key>" prefix, direct key match,
-// and single-file fallback to "doc[0].<key>" for multi-document YAML convenience.
+// Supports inline "<relative-file>:<key>" cross-file syntax, explicit fileFilter,
+// direct key match, and fallback to "doc[0].<key>" for multi-document YAML convenience.
 func LookupKey(env *parser.EnvConfig, fileFilter, key string) (string, bool) {
 	if env == nil {
 		return "", false
 	}
+
+	// Support explicit "<relative-file>:<key>" syntax (takes precedence over rule-level fileFilter
+	// so cross-file assertions like `config/app.json:a implies k8s/deployment.yaml:b` work cleanly).
+	if candidateFile, candidateKey, ok := splitFileKey(key); ok {
+		kv, exists := env.Files[candidateFile]
+		if !exists {
+			return "", false
+		}
+		return lookupInFileMap(kv, candidateKey)
+	}
+
 	if fileFilter != "" {
-		kv := env.Files[fileFilter]
+		kv := env.Files[normalizeFilePath(fileFilter)]
 		if kv == nil {
 			return "", false
 		}
-		if v, ok := kv[key]; ok {
-			return v, true
-		}
-		if !strings.HasPrefix(key, "doc[") {
-			if v, ok := kv["doc[0]."+key]; ok {
-				return v, true
-			}
-		}
-		return "", false
-	}
-
-	// Support explicit "<relative-file>:<key>" syntax.
-	if colon := strings.IndexByte(key, ':'); colon > 0 && colon < len(key)-1 {
-		candidateFile := key[:colon]
-		candidateKey := key[colon+1:]
-		if kv, exists := env.Files[candidateFile]; exists {
-			if v, ok := kv[candidateKey]; ok {
-				return v, true
-			}
-		}
+		return lookupInFileMap(kv, key)
 	}
 
 	files := make([]string, 0, len(env.Files))
@@ -665,6 +670,50 @@ func LookupKey(env *parser.EnvConfig, fileFilter, key string) (string, bool) {
 	}
 
 	return "", false
+}
+
+func lookupInFileMap(kv map[string]string, key string) (string, bool) {
+	if kv == nil {
+		return "", false
+	}
+	if v, ok := kv[key]; ok {
+		return v, true
+	}
+	if !strings.HasPrefix(key, "doc[") {
+		if v, ok := kv["doc[0]."+key]; ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// splitFileKey parses optional "<relative-file>:<key>" references (e.g. "config/app.json:http.timeout"
+// or "k8s/deployment.yaml:doc[0].spec.ports[0].port").
+func splitFileKey(expr string) (file, key string, ok bool) {
+	colon := strings.IndexByte(expr, ':')
+	if colon <= 0 || colon >= len(expr)-1 {
+		return "", "", false
+	}
+	rawFile := strings.TrimSpace(expr[:colon])
+	rawKey := strings.TrimSpace(expr[colon+1:])
+	if rawFile == "" || rawKey == "" {
+		return "", "", false
+	}
+	// Ensure the left side looks like a supported config filename or slash path,
+	// avoiding confusion with URL schemes like "https://...".
+	if strings.HasPrefix(rawKey, "//") {
+		return "", "", false
+	}
+	normFile := normalizeFilePath(rawFile)
+	if !parser.SupportedExtension(normFile) && !strings.Contains(normFile, "/") {
+		return "", "", false
+	}
+	return normFile, rawKey, true
+}
+
+func normalizeFilePath(p string) string {
+	cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
+	return strings.TrimPrefix(cleaned, "./")
 }
 
 // RenderReport formats a SuiteResult as table, md, or json.

@@ -228,28 +228,55 @@ func newTestCmd(stdout io.Writer) *cobra.Command {
 }
 
 func newInferCmd(stdout io.Writer) *cobra.Command {
-	var outPath string
+	var (
+		outPath string
+		fromGit bool
+		commits int
+	)
 
 	cmd := &cobra.Command{
 		Use:   "infer <dir1> <dir2> [dirN...]",
-		Short: "Generate starter declarative YAML config tests from 2-N environment directories",
+		Short: "Generate starter declarative YAML config tests from 2-N environment directories (or git history)",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			suite, err := infer.InferDirs(args)
-			if err != nil {
-				return fmt.Errorf("infer rules: %w", err)
+			if fromGit && commits < 1 {
+				return fmt.Errorf("invalid --commits value %d: must be >= 1", commits)
 			}
 
-			raw, err := spec.MarshalYAML(suite)
-			if err != nil {
-				return fmt.Errorf("marshal inferred rules: %w", err)
+			var (
+				raw       []byte
+				ruleCount int
+				err       error
+			)
+			if fromGit {
+				mined, mineErr := infer.InferFromGit(args, infer.GitMineOptions{
+					Commits: commits,
+				})
+				if mineErr != nil {
+					return fmt.Errorf("infer rules from git history: %w", mineErr)
+				}
+				raw, err = infer.FormatAnnotatedYAML(mined)
+				if err != nil {
+					return fmt.Errorf("format mined rules: %w", err)
+				}
+				ruleCount = len(mined.Rules)
+			} else {
+				suite, inferErr := infer.InferDirs(args)
+				if inferErr != nil {
+					return fmt.Errorf("infer rules: %w", inferErr)
+				}
+				raw, err = spec.MarshalYAML(suite)
+				if err != nil {
+					return fmt.Errorf("marshal inferred rules: %w", err)
+				}
+				ruleCount = len(suite.Rules)
 			}
 
 			if outPath != "" {
 				if err := os.WriteFile(outPath, raw, 0o644); err != nil {
 					return fmt.Errorf("write inferred rules to %q: %w", outPath, err)
 				}
-				fmt.Fprintf(stdout, "Wrote %d inferred rule(s) to %s\n", len(suite.Rules), outPath)
+				fmt.Fprintf(stdout, "Wrote %d inferred rule(s) to %s\n", ruleCount, outPath)
 				return nil
 			}
 
@@ -259,14 +286,17 @@ func newInferCmd(stdout io.Writer) *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Optional output file path (defaults to stdout)")
+	cmd.Flags().BoolVar(&fromGit, "from-git", false, "Mine invariants over git commit history with support and revert correlation annotations")
+	cmd.Flags().IntVar(&commits, "commits", infer.DefaultGitCommits, "Maximum number of git commits touching target directories to inspect with --from-git")
 	return cmd
 }
 
 func newMutateCmd(stdout io.Writer) *cobra.Command {
 	var (
-		rulesPath string
-		formatStr string
-		minScore  float64
+		rulesPath    string
+		formatStr    string
+		minScore     float64
+		suggestRules bool
 	)
 
 	cmd := &cobra.Command{
@@ -284,7 +314,9 @@ func newMutateCmd(stdout io.Writer) *cobra.Command {
 				return err
 			}
 
-			res, err := mutate.RunDirs(suite, args)
+			res, err := mutate.RunDirsWithOptions(suite, args, mutate.Options{
+				SuggestRules: suggestRules,
+			})
 			if err != nil {
 				return fmt.Errorf("run mutation testing: %w", err)
 			}
@@ -305,5 +337,6 @@ func newMutateCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringVarP(&rulesPath, "rules", "r", spec.DefaultRulesFile, "Path to YAML rule specification file")
 	cmd.Flags().StringVarP(&formatStr, "format", "f", "table", "Output format: table, md, or json")
 	cmd.Flags().Float64Var(&minScore, "min-score", 0, "Exit non-zero if mutation score (%) is below threshold (0-100)")
+	cmd.Flags().BoolVar(&suggestRules, "suggest-rules", false, "Synthesize ready-to-paste .driftsieve-tests.yaml rules to kill high-risk surviving mutants")
 	return cmd
 }
