@@ -1,0 +1,38 @@
+version: 1
+rules:
+  - name: unique database hosts across environments
+    assert: unique(db.host) across envs
+
+  - name: unique api base URLs across environments
+    assert: unique(api.baseUrl) across envs
+
+  - name: consistent database SSL mode across environments
+    assert: same(db.sslMode) across envs
+
+  - name: consistent HTTP retry count across environments
+    assert: same(http.retries) across envs
+
+  - name: prod scales at least as high as staging
+    where: env == "prod"
+    assert: doc[0].spec.replicas >= staging.doc[0].spec.replicas
+
+  - name: memory request fits within 512Mi
+    assert: doc[0].spec.template.spec.containers[0].resources.requests.memory <= 512Mi
+
+  - name: container memory limit must be set in non-dev environments
+    where: env != "dev"
+    assert: doc[0].spec.template.spec.containers[0].resources.limits.memory exists
+
+  - name: TLS must remain enabled in production
+    where: env == "prod"
+    assert: security.tls.enabled == true
+
+  - name: HTTP timeout stays within safe latency bounds
+    assert: http.timeout between 500ms and 10s
+
+  - name: DB pool maxSize must stay at least 10 in production
+    where: env == "prod"
+    assert: db.pool.maxSize >= 10
+
+  - name: TLS enabled implies idle timeout is configured
+    assert: security.tls.enabled implies db.pool.idleTimeout exists

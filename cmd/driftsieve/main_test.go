@@ -373,3 +373,76 @@ const maxPool = "DATABASE_POOL_MAX_SIZE"
 		t.Errorf("active branch changed to %q, want dev", active)
 	}
 }
+
+func TestTestInferMutateCommands(t *testing.T) {
+	root := t.TempDir()
+	devDir := filepath.Join(root, "dev")
+	prodDir := filepath.Join(root, "prod")
+	for _, d := range []string{devDir, prodDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(devDir, "app.json"), []byte(`{
+		"db": {"host": "dev-db.internal", "sslMode": "require"},
+		"http": {"timeout": "500ms"},
+		"security": {"tls": {"enabled": true}}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "app.json"), []byte(`{
+		"db": {"host": "prod-db.internal", "sslMode": "require"},
+		"http": {"timeout": "5s"},
+		"security": {"tls": {"enabled": true}}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. `driftsieve infer` generates a valid starter YAML file.
+	inferredPath := filepath.Join(root, ".driftsieve-tests.yaml")
+	var inferOut, inferErr bytes.Buffer
+	if err := execute([]string{"infer", devDir, prodDir, "--out", inferredPath}, &inferOut, &inferErr); err != nil {
+		t.Fatalf("infer command error: %v", err)
+	}
+	if !strings.Contains(inferOut.String(), "Wrote") {
+		t.Errorf("unexpected infer output: %s", inferOut.String())
+	}
+
+	// 2. `driftsieve test` passes on the inferred suite.
+	var testOut, testErr bytes.Buffer
+	if err := execute([]string{"test", devDir, prodDir, "--rules", inferredPath, "--format", "md"}, &testOut, &testErr); err != nil {
+		t.Fatalf("test command error on inferred rules: %v\n%s", err, testOut.String())
+	}
+	if !strings.Contains(testOut.String(), "DriftSieve Config Test Report") || !strings.Contains(testOut.String(), "**Failed:** 0") {
+		t.Errorf("unexpected test output:\n%s", testOut.String())
+	}
+
+	// 3. `driftsieve mutate` computes Mutation Score and reports surviving mutants.
+	var mutOut, mutErr bytes.Buffer
+	if err := execute([]string{"mutate", devDir, prodDir, "--rules", inferredPath, "--format", "table"}, &mutOut, &mutErr); err != nil {
+		t.Fatalf("mutate command error: %v", err)
+	}
+	if !strings.Contains(mutOut.String(), "Mutation Score:") {
+		t.Errorf("expected Mutation Score in output:\n%s", mutOut.String())
+	}
+
+	// 4. `driftsieve test` exits with checkFailedError when a rule fails.
+	failingRules := filepath.Join(root, "failing.yaml")
+	if err := os.WriteFile(failingRules, []byte("rules:\n  - name: impossible timeout\n    assert: http.timeout <= 100ms\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var failOut, failErr bytes.Buffer
+	err := execute([]string{"test", devDir, prodDir, "--rules", failingRules}, &failOut, &failErr)
+	var checkErr *checkFailedError
+	if !errors.As(err, &checkErr) {
+		t.Fatalf("expected checkFailedError, got %v", err)
+	}
+
+	// 5. `driftsieve mutate --min-score 100` fails when any mutant survives.
+	var minOut, minErr bytes.Buffer
+	err = execute([]string{"mutate", devDir, prodDir, "--rules", failingRules, "--min-score", "100"}, &minOut, &minErr)
+	if !errors.As(err, &checkErr) {
+		t.Fatalf("expected checkFailedError for --min-score 100, got %v", err)
+	}
+}

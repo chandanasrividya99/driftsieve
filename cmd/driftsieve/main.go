@@ -10,10 +10,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/chandanasrividya99/driftsieve/internal/differ"
+	"github.com/chandanasrividya99/driftsieve/internal/eval"
 	"github.com/chandanasrividya99/driftsieve/internal/graph"
+	"github.com/chandanasrividya99/driftsieve/internal/infer"
 	"github.com/chandanasrividya99/driftsieve/internal/learner"
+	"github.com/chandanasrividya99/driftsieve/internal/mutate"
 	"github.com/chandanasrividya99/driftsieve/internal/report"
 	"github.com/chandanasrividya99/driftsieve/internal/scorer"
+	"github.com/chandanasrividya99/driftsieve/internal/spec"
 )
 
 type riskThresholdError struct {
@@ -25,10 +29,19 @@ func (e *riskThresholdError) Error() string {
 	return fmt.Sprintf("risk threshold exceeded: max risk score %d >= threshold %d", e.maxRisk, e.threshold)
 }
 
+type checkFailedError struct {
+	msg string
+}
+
+func (e *checkFailedError) Error() string {
+	return e.msg
+}
+
 func main() {
 	if err := execute(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		var riskErr *riskThresholdError
-		if errors.As(err, &riskErr) {
+		var checkErr *checkFailedError
+		if errors.As(err, &riskErr) || errors.As(err, &checkErr) {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(2)
 		}
@@ -58,6 +71,9 @@ func newRootCmd(workDir string, stdout, stderr io.Writer) *cobra.Command {
 	rootCmd.SetErr(stderr)
 
 	rootCmd.AddCommand(newDiffCmd(workDir, stdout))
+	rootCmd.AddCommand(newTestCmd(stdout))
+	rootCmd.AddCommand(newInferCmd(stdout))
+	rootCmd.AddCommand(newMutateCmd(stdout))
 	return rootCmd
 }
 
@@ -169,5 +185,125 @@ func newDiffCmd(workDir string, stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&branches, "branches", nil, "Comma-separated list of 2-N git branches to compare without checking them out")
 	cmd.Flags().StringVar(&branchPath, "path", "", "Optional subdirectory within each branch to compare (only valid with --branches)")
 
+	return cmd
+}
+
+func newTestCmd(stdout io.Writer) *cobra.Command {
+	var (
+		rulesPath string
+		formatStr string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "test <dir1> [dir2...]",
+		Short: "Run declarative cross-environment config tests from a YAML rule file",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			suite, err := spec.LoadFile(rulesPath)
+			if err != nil {
+				return err
+			}
+
+			res, err := eval.EvaluateDirs(suite, args)
+			if err != nil {
+				return fmt.Errorf("evaluate config tests: %w", err)
+			}
+
+			if err := eval.RenderReport(stdout, res, formatStr); err != nil {
+				return fmt.Errorf("render test report: %w", err)
+			}
+
+			if res.Failed > 0 {
+				return &checkFailedError{
+					msg: fmt.Sprintf("config tests failed: %d/%d checks failed", res.Failed, res.Total),
+				}
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&rulesPath, "rules", "r", spec.DefaultRulesFile, "Path to YAML rule specification file")
+	cmd.Flags().StringVarP(&formatStr, "format", "f", "table", "Output format: table, md, or json")
+	return cmd
+}
+
+func newInferCmd(stdout io.Writer) *cobra.Command {
+	var outPath string
+
+	cmd := &cobra.Command{
+		Use:   "infer <dir1> <dir2> [dirN...]",
+		Short: "Generate starter declarative YAML config tests from 2-N environment directories",
+		Args:  cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			suite, err := infer.InferDirs(args)
+			if err != nil {
+				return fmt.Errorf("infer rules: %w", err)
+			}
+
+			raw, err := spec.MarshalYAML(suite)
+			if err != nil {
+				return fmt.Errorf("marshal inferred rules: %w", err)
+			}
+
+			if outPath != "" {
+				if err := os.WriteFile(outPath, raw, 0o644); err != nil {
+					return fmt.Errorf("write inferred rules to %q: %w", outPath, err)
+				}
+				fmt.Fprintf(stdout, "Wrote %d inferred rule(s) to %s\n", len(suite.Rules), outPath)
+				return nil
+			}
+
+			_, err = stdout.Write(raw)
+			return err
+		},
+	}
+
+	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Optional output file path (defaults to stdout)")
+	return cmd
+}
+
+func newMutateCmd(stdout io.Writer) *cobra.Command {
+	var (
+		rulesPath string
+		formatStr string
+		minScore  float64
+	)
+
+	cmd := &cobra.Command{
+		Use:   "mutate <dir1> [dir2...]",
+		Short: "Run mutation testing against your config test suite to measure assertion strength",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			minScoreSet := cmd.Flags().Changed("min-score")
+			if minScoreSet && (minScore < 0 || minScore > 100) {
+				return fmt.Errorf("invalid --min-score value %.1f: must be between 0 and 100", minScore)
+			}
+
+			suite, err := spec.LoadFile(rulesPath)
+			if err != nil {
+				return err
+			}
+
+			res, err := mutate.RunDirs(suite, args)
+			if err != nil {
+				return fmt.Errorf("run mutation testing: %w", err)
+			}
+
+			if err := mutate.RenderReport(stdout, res, formatStr); err != nil {
+				return fmt.Errorf("render mutation report: %w", err)
+			}
+
+			if minScoreSet && res.MutationScore < minScore {
+				return &checkFailedError{
+					msg: fmt.Sprintf("mutation score %.1f%% is below --min-score %.1f%%", res.MutationScore, minScore),
+				}
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&rulesPath, "rules", "r", spec.DefaultRulesFile, "Path to YAML rule specification file")
+	cmd.Flags().StringVarP(&formatStr, "format", "f", "table", "Output format: table, md, or json")
+	cmd.Flags().Float64Var(&minScore, "min-score", 0, "Exit non-zero if mutation score (%) is below threshold (0-100)")
 	return cmd
 }

@@ -6,12 +6,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-DriftSieve-2088FF?logo=github-actions&logoColor=white)](https://github.com/marketplace/actions/driftsieve)
 
-> **Argo CD / `helm diff` tell you what changed; DriftSieve tells you whether it matters.**
+> **Argo CD / `helm diff` tell you what changed; DriftSieve tells you whether it matters—and lets you write unit & mutation tests for your configs.**
 
 <p align="center">
   <img src="docs/images/pr-comment.png" alt="DriftSieve PR Comment" width="500">
 </p>
-
 
 ### Try it in 10 seconds
 
@@ -21,7 +20,12 @@ git clone https://github.com/chandanasrividya99/driftsieve.git && cd driftsieve
 driftsieve diff testdata/envs/dev testdata/envs/staging testdata/envs/prod --code-root testdata/services
 ```
 
-DriftSieve is a lightweight Go CLI and drop-in GitHub Action that semantically compares configuration files (`.yaml`, `.yml`, `.json`, `.properties`, `.toml`, `.env` / `.env.*` — including multi-document Kubernetes manifests) across 2–N environment directories or Git branches, separates **expected environment variance** from **accidental drift**, and assigns an explainable **0–100 risk score** to every difference.
+DriftSieve is a lightweight Go CLI and drop-in GitHub Action for `.yaml`, `.yml`, `.json`, `.properties`, `.toml`, and `.env`/`.env.*` configs across 2–N environment directories or Git branches:
+
+- **Drift Risk Scoring (`driftsieve diff`):** Separates expected environment variance from accidental drift with a 0–100 risk score powered by priors, git history, and static code blast radius.
+- **Declarative Cross-Env Testing (`driftsieve test`):** Assert unit-aware bounds (`500ms`, `512Mi`, `1Gi`), cross-env uniqueness/equality, env-relative invariants, and `implies` rules in YAML.
+- **Starter Rule Inference (`driftsieve infer`):** Auto-generate a passing `.driftsieve-tests.yaml` baseline directly from your existing environment configs.
+- **Config Mutation Testing (`driftsieve mutate`):** Inject targeted config bugs (flipped booleans, zeroed/10x limits, deleted keys, dev-copied-to-prod) to measure your test suite's **Mutation Score (%)**.
 
 ---
 
@@ -100,6 +104,42 @@ driftsieve diff envs/dev envs/staging envs/prod \
 | `--history-limit` | `100` | Max git commits touching target directories to mine for historical variance & churn |
 | `--no-git` | `false` | Disable git history mining and score with built-in priors (+ blast radius if configured) |
 | `--code-root` | none | Source code root directory to scan for config references (repeatable) |
+
+---
+
+## Declarative Cross-Env Testing (`test`, `infer`, `mutate`)
+
+Define unit-aware, cross-environment invariants in `.driftsieve-tests.yaml` (supports `==`, `!=`, `<`, `<=`, `>`, `>=`, `between`, `exists`, `not exists`, `implies`, `unique(...) across envs`, `same(...) across envs`, and env-relative keys like `staging.<key>`):
+
+```yaml
+version: 1
+rules:
+  - name: unique database hosts across environments
+    assert: unique(db.host) across envs
+
+  - name: HTTP timeout stays within safe latency bounds
+    assert: http.timeout between 500ms and 10s
+
+  - name: prod scales at least as high as staging
+    where: env == "prod"
+    assert: doc[0].spec.replicas >= staging.doc[0].spec.replicas
+
+  - name: TLS enabled implies idle timeout is configured
+    assert: security.tls.enabled implies db.pool.idleTimeout exists
+```
+
+Run tests, infer a starter rule file, or mutation-test your assertions against the sample environments:
+
+```bash
+# Run declarative cross-env config tests (defaults to --rules .driftsieve-tests.yaml)
+driftsieve test testdata/envs/dev testdata/envs/staging testdata/envs/prod --rules .driftsieve-tests.yaml
+
+# Auto-generate starter YAML rules from existing environment configs
+driftsieve infer testdata/envs/dev testdata/envs/staging testdata/envs/prod --out .driftsieve-tests.yaml
+
+# Mutation-test your rules and fail if Mutation Score < 70%
+driftsieve mutate testdata/envs/dev testdata/envs/staging testdata/envs/prod --rules .driftsieve-tests.yaml --min-score 70
+```
 
 ---
 
